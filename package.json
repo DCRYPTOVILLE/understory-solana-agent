@@ -1,0 +1,14 @@
+{
+  "name": "understory-solana-agent",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --env-file=.env --watch server.js",
+    "test": "node --test tests/"
+  },
+  "engines": {
+    "node": ">=20.12"
+  }
+}

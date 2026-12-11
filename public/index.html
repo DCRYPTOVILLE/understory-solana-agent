@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Understory — Solana Exit Forensics</title>
+<meta name="description" content="Investigate observable liquidity-provider and swap activity behind a Solana token's deteriorating market conditions.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230c0f0e'/%3E%3Cpath d='M8 9v9a8 8 0 0016 0V9' fill='none' stroke='%23b7f36b' stroke-width='3'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="topbar">
+  <button class="icon-btn menu-btn" id="menuBtn" aria-label="Toggle navigation" aria-expanded="false" aria-controls="nav">☰</button>
+  <a class="brand" href="#/dashboard"><span class="mark" aria-hidden="true"></span>Understory<small>Solana Exit Forensics</small></a>
+  <div class="topbar-status" id="topStatus" aria-live="polite"></div>
+</header>
+
+<div class="layout">
+  <nav class="nav" id="nav" aria-label="Primary">
+    <a href="#/dashboard" data-route="dashboard"><i>01</i>Dashboard</a>
+    <a href="#/token" data-route="token"><i>02</i>Token</a>
+    <a href="#/liquidity" data-route="liquidity"><i>03</i>Liquidity events</a>
+    <a href="#/sells" data-route="sells"><i>04</i>Sell-flow</a>
+    <a href="#/timeline" data-route="timeline"><i>05</i>Exit timeline</a>
+    <a href="#/report" data-route="report"><i>06</i>Report</a>
+    <a href="#/methodology" data-route="methodology"><i>07</i>Data coverage</a>
+    <div class="nav-foot">
+      <div class="nav-inv" id="navInv">No active investigation</div>
+    </div>
+  </nav>
+
+  <main id="main" tabindex="-1"></main>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+<script type="module" src="/app.js"></script>
+</body>
+</html>

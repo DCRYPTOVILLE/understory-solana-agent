@@ -1,0 +1,148 @@
+// Pure helpers shared by the server (lib/investigate.js), the browser (app.js) and the tests.
+// No DOM, no network, no secrets.
+
+export const CATEGORY_RANK = { LP_REMOVE: 0, LP_ADD: 1, SWAP_SELL: 2, SWAP_BUY: 3 };
+
+export function fmtDuration(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return "an unknown duration";
+  const s = ms / 1000;
+  if (s < 1) return "under 1 second";
+  if (s < 120) return `${Math.round(s)} second${Math.round(s) === 1 ? "" : "s"}`;
+  const m = s / 60;
+  if (m < 120) return `${Math.round(m)} minutes`;
+  const h = m / 60;
+  if (h < 48) return `${h.toFixed(1)} hours`;
+  return `${(h / 24).toFixed(1)} days`;
+}
+
+const fmtIso = iso => (iso ? String(iso).replace("T", " ").replace(/\.\d+Z$/, "Z") : "unknown");
+
+/** Deterministic newest-first ordering. Ties: block number (desc), category rank, id. */
+export function compareEvents(a, b) {
+  const ta = Date.parse(a.timestamp), tb = Date.parse(b.timestamp);
+  if (ta !== tb) return tb - ta;
+  const ba = Number.isFinite(a.block_number) ? a.block_number : -Infinity;
+  const bb = Number.isFinite(b.block_number) ? b.block_number : -Infinity;
+  if (ba !== bb) return bb - ba;
+  const ra = CATEGORY_RANK[a.category] ?? 99, rb = CATEGORY_RANK[b.category] ?? 99;
+  if (ra !== rb) return ra - rb;
+  return String(a.id).localeCompare(String(b.id));
+}
+
+/** Merge LP events and swaps into one newest-first list. Duplicate ids are dropped. */
+export function mergeTimeline(lpEvents = [], trades = []) {
+  const seen = new Set();
+  const out = [];
+  for (const e of [...lpEvents, ...trades]) {
+    if (!e || seen.has(e.id)) continue;
+    seen.add(e.id);
+    out.push(e);
+  }
+  return out.sort(compareEvents);
+}
+
+/** Cursor-free "show more" slice. */
+export function pageSlice(items, limit) {
+  const n = Math.max(0, Math.min(limit, items.length));
+  return { items: items.slice(0, n), shown: n, total: items.length, hasMore: n < items.length };
+}
+
+/**
+ * Sum a numeric USD field without turning missing values into zero.
+ * status: none (no records) | unavailable (records, no valuations) | partial | complete
+ * A genuine 0 is a valuation.
+ */
+export function sumUsd(records, field = "usd_value") {
+  let sum = 0, valued = 0;
+  for (const r of records) {
+    const v = r?.[field];
+    if (typeof v === "number" && Number.isFinite(v)) { sum += v; valued++; }
+  }
+  const total = records.length;
+  const missing = total - valued;
+  const status = total === 0 ? "none" : valued === 0 ? "unavailable" : missing > 0 ? "partial" : "complete";
+  return { sum: valued > 0 ? sum : null, valued, missing, total, status };
+}
+
+/** Evidence lists for the report, plus a reconciliation of totals against the underlying records. */
+export function reportEvidence(inv) {
+  const lp = inv?.liquidity?.events || [];
+  const trades = inv?.trades || [];
+  const removals = lp.filter(e => e.category === "LP_REMOVE");
+  const additions = lp.filter(e => e.category === "LP_ADD");
+  const timeline = mergeTimeline(lp, trades);
+  return {
+    removals, additions,
+    other_lp: lp.length - removals.length - additions.length,
+    removal_usd: sumUsd(removals), addition_usd: sumUsd(additions),
+    timeline_total: timeline.length,
+    reconciles: timeline.length === lp.length + trades.length
+      && removals.length + additions.length <= lp.length
+  };
+}
+
+export const LP_STATUS_LABEL = {
+  unsupported_dex: "Unsupported DEX",
+  not_queried_limit: "Not queried (application limit)",
+  not_queried_pool_mismatch: "Not queried (pool does not contain the investigated mint)",
+  query_failed: "Query failed",
+  queried_empty: "Queried, no events in period",
+  queried_complete: "Queried, events found",
+  queried_partial: "Queried, retrieval incomplete"
+};
+
+/** One definition of LP coverage used by the API, pool table, liquidity page, timeline and report. */
+export function summarizeLpCoverage(coverage = []) {
+  const c = {};
+  for (const k of Object.keys(LP_STATUS_LABEL)) c[k] = 0;
+  for (const p of coverage) c[p.status] = (c[p.status] || 0) + 1;
+  const total = coverage.length;
+  const queried = c.queried_empty + c.queried_complete + c.queried_partial;
+  const partialOrGap = c.queried_partial + c.query_failed + c.not_queried_limit + c.unsupported_dex + c.not_queried_pool_mismatch;
+  let text;
+  if (!total) {
+    text = "No pools were returned for this token, so no liquidity-event coverage exists.";
+  } else if (!queried && c.unsupported_dex === total) {
+    text = `None of the ${total} returned pool(s) is on a DEX with documented liquidity-event coverage (PumpSwap, Meteora DAMM v2). LP-event data is unavailable for all of them. This is a coverage gap, not evidence that no liquidity was withdrawn.`;
+  } else {
+    const parts = [];
+    if (c.queried_complete) parts.push(`${c.queried_complete} queried with events`);
+    if (c.queried_empty) parts.push(`${c.queried_empty} queried with no events in the period`);
+    if (c.queried_partial) parts.push(`${c.queried_partial} queried but incomplete`);
+    if (c.query_failed) parts.push(`${c.query_failed} query failed`);
+    if (c.not_queried_limit) parts.push(`${c.not_queried_limit} not queried (application limit)`);
+    if (c.not_queried_pool_mismatch) parts.push(`${c.not_queried_pool_mismatch} not queried (pool does not contain the mint)`);
+    if (c.unsupported_dex) parts.push(`${c.unsupported_dex} on unsupported DEXs`);
+    text = `Of ${total} returned pool(s): ${parts.join("; ")}.` +
+      (partialOrGap ? " Pools that were not successfully and fully queried are not evidence of absence." : "");
+  }
+  const severity = !total || !queried ? "warn" : partialOrGap ? "warn" : "ok";
+  return { total, counts: c, queried, text, severity, any_gap: partialOrGap > 0 };
+}
+
+/** Human-readable statement of what the trade dataset actually covers. */
+export function describeTradeCoverage(meta) {
+  if (!meta) return "Trade coverage unknown.";
+  const req = meta.requested_period;
+  const reqDur = req ? fmtDuration(Date.parse(req.to) - Date.parse(req.from)) : "the requested";
+  const n = (meta.in_period_count ?? 0).toLocaleString("en-US");
+  const obs = meta.observed;
+  const dur = obs?.earliest ? fmtDuration(Date.parse(obs.latest) - Date.parse(obs.earliest)) : null;
+  const span = obs?.earliest ? `${fmtIso(obs.earliest)} to ${fmtIso(obs.latest)}` : null;
+  switch (meta.status) {
+    case "complete":
+      return `${n} trade records retrieved. Retrieval finished within limits for the full requested ${reqDur} period.`;
+    case "partial_cap":
+      return `${n} trade records retrieved (retrieval cap of ${(meta.cap ?? 0).toLocaleString("en-US")} reached), covering ${dur} (${span}) of the requested ${reqDur} period. Statistics describe only these records.`;
+    case "partial_error":
+      return `${n} trade records retrieved before an API error stopped retrieval, covering ${dur} (${span}) of the requested ${reqDur} period. Statistics describe only these records.`;
+    case "partial_time":
+      return `${n} trade records retrieved before the time budget was reached, covering ${dur} (${span}) of the requested ${reqDur} period. Statistics describe only these records.`;
+    case "empty":
+      return `No trade records were returned for the requested ${reqDur} period.`;
+    case "error":
+      return `Trade retrieval failed and no records were retrieved${meta.error?.message ? ` (${meta.error.message})` : ""}.`;
+    default:
+      return "Trade coverage unknown.";
+  }
+}

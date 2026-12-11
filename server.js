@@ -1,0 +1,873 @@
+import http from "node:http";
+import { gzipSync } from "node:zlib";
+import { readFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { runInvestigation, parseRange, buildAiContext, LIMITS } from "./lib/investigate.js";
+
+// Hosts inject environment variables directly. Locally, load .env if it exists (never overrides real env vars).
+if (typeof process.loadEnvFile === "function") {
+  try { process.loadEnvFile(); } catch { /* no .env file: rely on the real environment */ }
+}
+
+const PORT = Number(process.env.PORT || 3000);
+const CG_KEY = process.env.COINGECKO_API_KEY;
+const AI_KEY = process.env.OPENAI_API_KEY;
+const AI_BASE = (
+  process.env.OPENAI_BASE_URL || "https://openrouter.ai/api/v1"
+).replace(/\/$/, "");
+const AI_MODEL =
+  process.env.OPENAI_MODEL || "liquid/lfm-3-1.7b:free";
+// Stop paging trades after this long so the response lands before typical 30-60 s proxy timeouts.
+const INVESTIGATE_BUDGET_MS = Math.max(5000, Number(process.env.INVESTIGATE_BUDGET_MS) || 40000);
+const AI_MAX_TOKENS = Math.max(256, Number(process.env.OPENAI_MAX_TOKENS) || 1200);
+const CG_BASE = "https://pro-api.coingecko.com/api/v3";
+
+const snapshots = new Map();
+const SNAPSHOT_TTL = 2 * 60 * 60 * 1000;
+
+function json(res, status, data) {
+  const body = Buffer.from(JSON.stringify(data));
+  const headers = {
+    "content-type": "application/json; charset=utf-8",
+    "access-control-allow-origin": "*",
+    "cache-control": "no-store",
+    vary: "accept-encoding"
+  };
+
+  if (body.length > 1024 && /\bgzip\b/.test(res.req?.headers?.["accept-encoding"] || "")) {
+    const zipped = gzipSync(body);
+    res.writeHead(status, { ...headers, "content-encoding": "gzip", "content-length": zipped.length });
+    return res.end(zipped);
+  }
+
+  res.writeHead(status, { ...headers, "content-length": body.length });
+  res.end(body);
+}
+
+function errorDetails(error) {
+  return {
+    message: error?.message || "Unknown error",
+    code: error?.code || null
+  };
+}
+
+function numeric(value) {
+  if (
+    value === null ||
+    value === undefined ||
+    value === "" ||
+    typeof value === "boolean"
+  ) {
+    return null;
+  }
+
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+function rounded(value, digits = 2) {
+  return value === null ? null : Number(value.toFixed(digits));
+}
+
+function extractRelationshipAddress(relationship) {
+  const id = relationship?.data?.id;
+
+  if (typeof id !== "string" || !id.includes("_")) {
+    return null;
+  }
+
+  return id.slice(id.indexOf("_") + 1) || null;
+}
+
+async function cg(path) {
+  if (!CG_KEY) {
+    throw new Error("CoinGecko API key is missing from .env");
+  }
+
+  const response = await fetch(CG_BASE + path, {
+    headers: {
+      accept: "application/json",
+      "x-cg-pro-api-key": CG_KEY
+    },
+    signal: AbortSignal.timeout(30000)
+  });
+
+  const responseText = await response.text();
+  let data;
+
+  try {
+    data = responseText ? JSON.parse(responseText) : {};
+  } catch {
+    throw new Error("CoinGecko returned an unreadable response.");
+  }
+
+  if (!response.ok) {
+    const failure = new Error(
+      data?.status?.error_message ||
+      data?.error ||
+      `CoinGecko request failed (${response.status})`
+    );
+    failure.httpStatus = response.status;
+    throw failure;
+  }
+
+  return data;
+}
+
+function analyzePools(poolRows, searchedMint) {
+  const poolResults = [];
+  const names = new Map();
+
+  for (let index = 0; index < poolRows.length; index++) {
+    const pool = poolRows[index];
+    const flags = [];
+
+    const liquidity = numeric(pool.liquidity_usd);
+    const volume = numeric(pool.volume_24h_usd);
+
+    const ratio =
+      liquidity !== null && volume !== null && volume > 0
+        ? liquidity / volume
+        : null;
+
+    const baseMint = pool.base_token_mint || null;
+    const quoteMint = pool.quote_token_mint || null;
+
+    if (!baseMint || !quoteMint) {
+      flags.push({
+        code: "POOL_TOKEN_IDENTITY_INCOMPLETE",
+        explanation:
+          "One or both token mint addresses are missing from the returned pool data."
+      });
+    }
+
+    if (
+      searchedMint &&
+      baseMint !== searchedMint &&
+      quoteMint !== searchedMint
+    ) {
+      flags.push({
+        code: "SEARCHED_TOKEN_NOT_IDENTIFIED",
+        explanation:
+          "Neither returned pool token mint matches the searched mint address. Pool identity needs further examination."
+      });
+    }
+
+    const name = String(pool.name || "").trim().toLowerCase();
+
+    if (name) {
+      if (!names.has(name)) {
+        names.set(name, []);
+      }
+
+      names.get(name).push({
+        index,
+        baseMint,
+        quoteMint,
+        poolAddress: pool.pool_address
+      });
+    }
+
+    poolResults.push({
+      pool_index: index,
+      pool_name: pool.name,
+      pool_address: pool.pool_address,
+      dex: pool.dex,
+      liquidity_to_volume_ratio: rounded(ratio),
+      flags
+    });
+  }
+
+  const identityChecks = [];
+
+  for (const [name, rows] of names.entries()) {
+    if (rows.length < 2) continue;
+
+    const distinctBaseMints = new Set(
+      rows.map(row => row.baseMint).filter(Boolean)
+    );
+
+    if (distinctBaseMints.size > 1) {
+      identityChecks.push({
+        displayed_pool_name: name,
+        pools_with_this_name: rows.length,
+        distinct_base_mint_count: distinctBaseMints.size,
+        finding:
+          "Pools sharing this displayed name have different base token mint addresses. A shared name does not establish that they represent the same asset."
+      });
+    }
+  }
+
+  const flaggedPools = poolResults.filter(
+    row => row.flags.length > 0
+  );
+
+  return {
+    method:
+      "Deterministic analysis of CoinGecko-reported pool fields. Liquidity-to-volume ratios are calculations, not risk scores. No independent onchain verification is performed.",
+    summary: {
+      pools_analyzed: poolResults.length,
+      flagged_pools: flaggedPools.length,
+      repeated_name_identity_checks: identityChecks.length
+    },
+    pool_results: poolResults,
+    identity_checks: identityChecks
+  };
+}
+
+function mapPool(row, searchedMint, symbols = new Map()) {
+  const attributes = row?.attributes || {};
+  const relationships = row?.relationships || {};
+
+  const baseMint = extractRelationshipAddress(
+    relationships.base_token
+  );
+
+  const quoteMint = extractRelationshipAddress(
+    relationships.quote_token
+  );
+
+  const poolAddress = attributes.address || null;
+
+  const dex =
+    relationships.dex?.data?.id ||
+    attributes.dex_name ||
+    null;
+
+  let searchedTokenRole = "Not identified";
+
+  if (baseMint === searchedMint) {
+    searchedTokenRole = "Base token";
+  } else if (quoteMint === searchedMint) {
+    searchedTokenRole = "Quote token";
+  }
+
+  const transactions = attributes.transactions?.h24 || {};
+  const volumeObject = attributes.volume_usd || {};
+  const changes = attributes.price_change_percentage || {};
+
+  const liquidityRaw = attributes.reserve_in_usd ?? null;
+  const volumeRaw = volumeObject.h24 ?? null;
+
+  const liquidity = numeric(liquidityRaw);
+  const volume = numeric(volumeRaw);
+
+  const dataQualityNotes = [];
+
+  if (!poolAddress) {
+    dataQualityNotes.push("Pool address was not supplied.");
+  }
+
+  if (liquidity === null) {
+    dataQualityNotes.push(
+      "CoinGecko did not supply a usable reserve_in_usd value."
+    );
+  }
+
+  if (volume === null) {
+    dataQualityNotes.push(
+      "CoinGecko did not supply a usable 24-hour volume value."
+    );
+  }
+
+  if (!baseMint || !quoteMint) {
+    dataQualityNotes.push(
+      "One or both token mint addresses could not be extracted."
+    );
+  }
+
+  return {
+    name: attributes.name || null,
+    dex,
+
+    liquidity_usd: liquidity,
+    volume_24h_usd: volume,
+
+    price_change_24h: numeric(changes.h24),
+
+    buys_24h: numeric(transactions.buys),
+    sells_24h: numeric(transactions.sells),
+
+    unique_buyers_24h: numeric(transactions.buyers),
+    unique_sellers_24h: numeric(transactions.sellers),
+
+    unique_traders_24h: null,
+
+    base_token_mint: baseMint,
+    quote_token_mint: quoteMint,
+    base_token_symbol: symbols.get(baseMint) || null,
+    quote_token_symbol: symbols.get(quoteMint) || null,
+    searched_token_role: searchedTokenRole,
+    pool_created_at: attributes.pool_created_at || null,
+
+    pool_id: row?.id || null,
+    pool_address: poolAddress,
+
+    geckoterminal_url: poolAddress
+      ? `https://www.geckoterminal.com/solana/pools/${encodeURIComponent(poolAddress)}`
+      : null,
+
+    source_fields: {
+      reserve_in_usd: liquidityRaw,
+      volume_usd_h24: volumeRaw,
+      base_token_price_usd:
+        attributes.base_token_price_usd ?? null,
+      quote_token_price_usd:
+        attributes.quote_token_price_usd ?? null
+    },
+
+    data_quality_notes: dataQualityNotes
+  };
+}
+
+async function tokenSnapshot(address) {
+  if (
+    !address ||
+    !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(address)
+  ) {
+    const error = new Error("Enter a valid Solana mint address.");
+    error.statusCode = 400;
+    throw error;
+  }
+
+  const encodedAddress = encodeURIComponent(address);
+
+  const paths = [
+    `/onchain/networks/solana/tokens/${encodedAddress}/info`,
+    `/onchain/networks/solana/tokens/${encodedAddress}/pools?page=1&include=base_token,quote_token,dex`,
+    `/onchain/simple/networks/solana/token_price/${encodedAddress}?include_24hr_price_change=true`
+  ];
+
+  const results = await Promise.allSettled(
+    paths.map(path => cg(path))
+  );
+
+  const gaps = {
+    token_info:
+      results[0].status === "rejected"
+        ? errorDetails(results[0].reason)
+        : null,
+
+    pools:
+      results[1].status === "rejected"
+        ? errorDetails(results[1].reason)
+        : null,
+
+    price:
+      results[2].status === "rejected"
+        ? errorDetails(results[2].reason)
+        : null
+  };
+
+  if (results.every(result => result.status === "rejected")) {
+    const reasons = [
+      `Token info: ${gaps.token_info?.message || "Unknown error"}`,
+      `Pools: ${gaps.pools?.message || "Unknown error"}`,
+      `Price: ${gaps.price?.message || "Unknown error"}`
+    ].join(" | ");
+
+    throw new Error(
+      `All CoinGecko requests failed. ${reasons}`
+    );
+  }
+
+  const infoData =
+    results[0].status === "fulfilled"
+      ? results[0].value
+      : {};
+
+  const poolData =
+    results[1].status === "fulfilled"
+      ? results[1].value
+      : {};
+
+  const priceData =
+    results[2].status === "fulfilled"
+      ? results[2].value
+      : {};
+
+  const token = infoData.data?.attributes || {};
+  const poolRows = Array.isArray(poolData.data)
+    ? poolData.data
+    : [];
+
+  const tokenSymbols = new Map();
+
+  for (const item of Array.isArray(poolData.included) ? poolData.included : []) {
+    const a = item?.attributes;
+
+    if (item?.type === "token" && a?.address && a?.symbol) {
+      tokenSymbols.set(a.address, a.symbol);
+    }
+  }
+
+  const pools = poolRows.map(row =>
+    mapPool(row, address, tokenSymbols)
+  );
+
+  const priceAttributes =
+    priceData.data?.attributes || {};
+
+  const priceRecord = {
+    price:
+      priceAttributes.token_prices?.[address] ?? null,
+
+    price_24h_change:
+      priceAttributes.h24_price_change_percentage?.[address] ?? null
+  };
+
+  const snapshot = {
+    mint: address,
+    retrieved_at: new Date().toISOString(),
+
+    source: {
+      provider: "CoinGecko API / GeckoTerminal onchain data",
+      network: "Solana",
+      pool_endpoint:
+        "/onchain/networks/solana/tokens/{address}/pools",
+      pool_fields:
+        "reserve_in_usd and volume_usd.h24 are provider-reported values."
+    },
+
+    token: {
+      name: token.name || null,
+      symbol: token.symbol || null,
+      image_url: token.image_url || null,
+      gt_score: numeric(token.gt_score),
+      holders: numeric(token.holders),
+      mint_authority: token.mint_authority || "Not supplied",
+      freeze_authority: token.freeze_authority || "Not supplied"
+    },
+
+    price: {
+      price: numeric(priceRecord.price),
+      price_24h_change: numeric(priceRecord.price_24h_change)
+    },
+
+    pools,
+    analysis: analyzePools(pools, address),
+    data_gaps: gaps
+  };
+
+  return snapshot;
+}
+
+function storeSnapshot(snapshot) {
+  const now = Date.now();
+
+  for (const [id, item] of snapshots.entries()) {
+    if (item.expiresAt <= now) {
+      snapshots.delete(id);
+    }
+  }
+
+  const snapshotId = randomUUID();
+
+  snapshots.set(snapshotId, {
+    snapshot,
+    expiresAt: now + SNAPSHOT_TTL
+  });
+
+  while (snapshots.size > 100) {
+    const oldest = snapshots.keys().next().value;
+    snapshots.delete(oldest);
+  }
+
+  return snapshotId;
+}
+
+function getSnapshot(snapshotId) {
+  if (!snapshotId) return null;
+
+  const item = snapshots.get(snapshotId);
+
+  if (!item) return null;
+
+  if (item.expiresAt <= Date.now()) {
+    snapshots.delete(snapshotId);
+    return null;
+  }
+
+  return item.snapshot;
+}
+
+async function askAgent(snapshot, question) {
+  if (!AI_KEY) {
+    throw new Error("AI API key is missing from .env");
+  }
+
+  const systemPrompt = (snapshot.kind === "investigation" ? `
+INVESTIGATION MODE:
+- The snapshot is an Understory exit investigation: liquidity events, swap trades, calculated stats, findings and limitations for a stated period.
+- Explain only what the records show. Separate observations (records), calculations (stats) and unknowns (limitations, unsupported pools).
+- Unsupported pools have UNAVAILABLE liquidity-event coverage. Never say they had no withdrawals.
+- Never claim wallets coordinate, and never call a wallet malicious or a token a rug pull based on selling patterns.
+- Temporal proximity of events is not causation.
+- No buy, sell or hold advice.
+- COVERAGE: trade_retrieval.coverage_text states exactly what the trade records cover. If trade_retrieval.is_partial is true, say so first, quote the observed interval, and describe every trade statistic as applying to the retrieved records only, never to the whole requested period.
+- LIQUIDITY: only pools with status queried_* were queried. queried_empty means a successful query returned no events in the period. query_failed, not_queried_* and unsupported_dex mean unknown, never "none".
+- Liquidity event USD values are the COMBINED value of both pool assets. Do not attribute them to the investigated token alone; use investigated_token_amount for that.
+- A USD total whose status is partial or unavailable must be described that way. Missing valuations are not zero.
+- Sender addresses are transaction signers, not verified owners. Do not infer coordination, intent or wrongdoing.
+- If findings or limitations conflict with your impression, follow the findings and limitations.
+- End with a short "What this data cannot show" list.
+` : "") + `
+You are Understory, a research companion for Solana token investigations.
+
+Answer the user's actual question using only the supplied token snapshot and its precomputed analysis.
+
+EVIDENCE RULES:
+- Never invent facts, metrics, sources, transactions or verification.
+- The snapshot contains CoinGecko-reported data, not independent onchain verification.
+- Clearly distinguish provider-reported facts, calculations, screening flags and unknowns.
+- Do not present a calculation as a provider-reported fact.
+- A screening flag is not proof of fraud, manipulation or wrongdoing.
+- If a field is null or absent, say it was not supplied.
+- A null entry in data_gaps means the API request succeeded. It does not mean every field in that response was supplied.
+- Do not infer missing values.
+- source_fields contains the original values returned by the provider. Do not claim they have been independently validated.
+
+TOKEN AND HOLDER RULES:
+- A holder count is a provider-reported holder count, not a verified count of people or wallets.
+- Do not call a token legitimate, safe, fraudulent or a scam based on this snapshot.
+- Different mint addresses identify different token mints.
+- Shared names or tickers do not prove two assets are identical.
+
+POOL AND TRADING RULES:
+- buys and sells are transaction counts, not unique trader counts.
+- unique_buyers_24h and unique_sellers_24h are separate provider-reported counts.
+- Never add buyers and sellers and call the result unique traders.
+- unique_traders_24h is null unless a genuine combined unique-trader metric is supplied.
+- Liquidity-to-volume ratio is calculated as reported pool reserve divided by reported 24-hour volume.
+- This ratio is not a risk score and has no universal warning threshold.
+- A high ratio alone does not prove incorrect data, manipulation, low liquidity or suspicious activity.
+- Do not speculate about why a value is unusually high.
+- When a value looks unusual, identify the exact provider-reported value and state that it has not been independently verified.
+- Do not silently discard or alter unusually large values.
+- Use the supplied DEX identifier only.
+- These are liquidity pools, not order books.
+- Do not claim a pool is a major, primary or main market unless evidence supports that description.
+- A pool address is a provider-supplied identifier, not proof of pool ownership or legitimacy.
+
+INVESTMENT RULES:
+- Do not provide buy, sell or hold recommendations.
+- Do not give price targets.
+- Do not describe price movement as upside, opportunity or a reason to trade.
+
+RESPONSE STYLE:
+- Answer the user's actual question directly.
+- Be specific and evidence-led.
+- Do not repeat the entire snapshot unnecessarily.
+- Keep the answer concise and under 350 words.
+- If information is missing, explain exactly what is missing.
+- Do not invent possible explanations to fill gaps.
+
+Use these sections when relevant:
+### Direct answer
+### What the data shows
+### Calculated findings
+### What deserves investigation
+### What is not verified
+### Bottom line
+`;
+
+  let response;
+
+  try {
+    response = await fetch(`${AI_BASE}/chat/completions`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${AI_KEY}`
+      },
+      signal: AbortSignal.timeout(60000),
+
+      body: JSON.stringify({
+        model: AI_MODEL,
+        temperature: 0.1,
+        max_tokens: AI_MAX_TOKENS,
+        messages: [
+          {
+            role: "system",
+            content: systemPrompt
+          },
+          {
+            role: "user",
+            content:
+              `USER QUESTION:\n${question}\n\n` +
+              `TOKEN SNAPSHOT:\n${JSON.stringify(snapshot)}`
+          }
+        ]
+      })
+    });
+  } catch (error) {
+    if (
+      error?.name === "TimeoutError" ||
+      error?.name === "AbortError"
+    ) {
+      throw new Error(
+        "The AI provider took too long to respond. Please try again."
+      );
+    }
+
+    throw new Error(
+      `Could not reach the AI provider: ${error?.message || "Network error"}`
+    );
+  }
+
+  const responseText = await response.text();
+  let data;
+
+  try {
+    data = responseText ? JSON.parse(responseText) : {};
+  } catch {
+    throw new Error(
+      "The AI provider returned an unreadable response."
+    );
+  }
+
+  if (!response.ok) {
+    const providerRaw = data?.error?.metadata?.raw;
+    const providerMessage =
+      (typeof providerRaw === "string" && providerRaw
+        ? `${data?.error?.message || "Provider error"}: ${providerRaw.slice(0, 200)}`
+        : null) ||
+      data?.error?.message ||
+      data?.message ||
+      `Request failed with HTTP ${response.status}`;
+
+    throw new Error(`AI provider error: ${providerMessage}`);
+  }
+
+  const choice = data?.choices?.[0];
+  const message = choice?.message;
+
+  let answer = "";
+
+  if (typeof message?.content === "string") {
+    answer = message.content.trim();
+  } else if (Array.isArray(message?.content)) {
+    answer = message.content
+      .filter(
+        part =>
+          part &&
+          (part.type === "text" || part.type === "output_text")
+      )
+      .map(part => part.text || part.content || "")
+      .join("\n")
+      .trim();
+  }
+
+  if (!answer) {
+    const finishReason = choice?.finish_reason || "not supplied";
+    const usage = data?.usage || {};
+
+    console.error("AI provider returned no text:", {
+      model: data?.model || AI_MODEL,
+      finish_reason: finishReason,
+      completion_tokens:
+        usage?.completion_tokens ??
+        usage?.completionTokens ??
+        "not supplied",
+      message_fields: message ? Object.keys(message) : [],
+      response_id: data?.id || null
+    });
+
+    if (finishReason === "length") {
+      throw new Error(
+        "The AI model used its response limit before producing an answer. It is probably a reasoning model: raise OPENAI_MAX_TOKENS or choose a non-reasoning OPENAI_MODEL. The investigation itself is unaffected."
+      );
+    }
+
+    if (finishReason === "content_filter") {
+      throw new Error(
+        "The AI provider blocked this response. Try rephrasing the question."
+      );
+    }
+
+    throw new Error(
+      `The AI provider returned no final text (finish reason: ${finishReason}). Please try again.`
+    );
+  }
+
+  return {
+    answer,
+    finish_reason: choice?.finish_reason || null,
+    model: data?.model || AI_MODEL,
+    usage: data?.usage || null,
+    snapshot_retrieved_at: snapshot.retrieved_at
+  };
+}
+
+async function readBody(req) {
+  let body = "";
+
+  for await (const chunk of req) {
+    body += chunk;
+
+    if (body.length > 1_000_000) {
+      const error = new Error("Request body is too large.");
+      error.statusCode = 413;
+      throw error;
+    }
+  }
+
+  try {
+    return body ? JSON.parse(body) : {};
+  } catch {
+    const error = new Error("Request body must contain valid JSON.");
+    error.statusCode = 400;
+    throw error;
+  }
+}
+
+const server = http.createServer(async (req, res) => {
+  try {
+    const url = new URL(
+      req.url,
+      `http://${req.headers.host || "localhost"}`
+    );
+
+    if (req.method === "OPTIONS") {
+      res.writeHead(204, {
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, POST, OPTIONS",
+        "access-control-allow-headers": "content-type"
+      });
+
+      return res.end();
+    }
+
+    if (
+      req.method === "GET" &&
+      url.pathname === "/api/health"
+    ) {
+      return json(res, 200, {
+        status: "ok",
+        service: "Understory",
+        ai_configured: Boolean(AI_KEY),
+        coingecko_configured: Boolean(CG_KEY)
+      });
+    }
+
+    if (
+      req.method === "GET" &&
+      url.pathname === "/api/token"
+    ) {
+      const address = url.searchParams.get("address");
+      const snapshot = await tokenSnapshot(address);
+      const snapshotId = storeSnapshot(snapshot);
+
+      return json(res, 200, {
+        ...snapshot,
+        snapshot_id: snapshotId
+      });
+    }
+
+    if (
+      req.method === "GET" &&
+      url.pathname === "/api/investigate"
+    ) {
+      const address = url.searchParams.get("address");
+      const range = parseRange(
+        url.searchParams.get("from"),
+        url.searchParams.get("to")
+      );
+      const snapshot = await tokenSnapshot(address);
+      const investigation = await runInvestigation({
+        cg,
+        snapshot,
+        range,
+        limits: { ...LIMITS, timeBudgetMs: INVESTIGATE_BUDGET_MS }
+      });
+      // Only the compact evidence packet is kept for /api/ask; the full record set goes to the browser only.
+      const snapshotId = storeSnapshot(buildAiContext(investigation));
+
+      return json(res, 200, {
+        ...investigation,
+        snapshot_id: snapshotId
+      });
+    }
+
+    if (
+      req.method === "POST" &&
+      url.pathname === "/api/ask"
+    ) {
+      const body = await readBody(req);
+      const question = String(body.question || "").trim();
+
+      if (!question) {
+        return json(res, 400, {
+          error: "Enter a question first."
+        });
+      }
+
+      if (question.length > 2000) {
+        return json(res, 400, {
+          error:
+            "Question is too long. Keep it under 2,000 characters."
+        });
+      }
+
+      const snapshot = getSnapshot(body.snapshot_id);
+
+      if (!snapshot) {
+        return json(res, 410, {
+          error:
+            "This token snapshot has expired or is unavailable. Inspect the token again before asking."
+        });
+      }
+
+      const result = await askAgent(snapshot, question);
+
+      return json(res, 200, result);
+    }
+
+    if (
+      req.method === "GET" &&
+      url.pathname === "/"
+    ) {
+      const html = await readFile(
+        new URL("./public/index.html", import.meta.url)
+      );
+
+      res.writeHead(200, {
+        "content-type": "text/html; charset=utf-8"
+      });
+
+      return res.end(html);
+    }
+
+    if (req.method === "GET" && /^\/[\w.-]+\.(js|css|svg|ico|png)$/.test(url.pathname)) {
+      const types = { js: "text/javascript", css: "text/css", svg: "image/svg+xml", ico: "image/x-icon", png: "image/png" };
+      try {
+        const file = await readFile(new URL("./public" + url.pathname, import.meta.url));
+        res.writeHead(200, { "content-type": types[url.pathname.split(".").pop()] + "; charset=utf-8" });
+        return res.end(file);
+      } catch {
+        return json(res, 404, { error: "Route not found." });
+      }
+    }
+
+    return json(res, 404, {
+      error: "Route not found."
+    });
+
+  } catch (error) {
+    console.error("Server error:", error);
+
+    return json(
+      res,
+      error.statusCode || 500,
+      {
+        error: error.message || "Internal server error."
+      }
+    );
+  }
+});
+
+server.listen(PORT, () => {
+  console.log(
+    `Understory running at http://localhost:${PORT}`
+  );
+});
