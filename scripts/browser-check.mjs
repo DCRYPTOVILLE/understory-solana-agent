@@ -90,6 +90,8 @@ for (const r of routes.slice(1)) {
 
 // sells page
 await go("#/sells");
+check("sell-flow page shows retrieval accounting (calls, slices, analysed vs returned)", await ev("(() => { const t = document.querySelector('#main').innerText; return t.includes('Retrieval:') && /slices:/.test(t) && /analysed/.test(t) && /stopped:/.test(t); })()"));
+check("sell-flow page states measured coverage of the requested period", await ev("/% of the requested .* period is covered|full requested .* period is covered/.test(document.querySelector('#main').innerText)"));
 if (inv.trades_meta.is_partial) {
   check("sell-flow page shows partial warning with real numbers", await ev(`(() => { const t = document.querySelector('#main').innerText; return t.includes('Partial trade data') && t.includes('Statistics from') && t.includes('retrieved records'); })()`));
   check("chart axis labelled as observed interval", await ev("document.querySelector('#main').innerText.includes('observed trade interval only')"));
@@ -114,6 +116,8 @@ await shot("04-liquidity.png");
 
 // timeline
 await go("#/timeline");
+if (inv.payload && inv.payload.bounded) check("timeline discloses that it shows a subset of the analysed records", await ev("(() => { const t = document.querySelector('#main').innerText; return t.includes('This timeline shows a subset') && t.includes('analysed'); })()"));
+check("payload counts reconcile in the browser", await ev("(() => { const i = window.__understory.state.inv; return i.payload.records_returned === i.trades.length && i.payload.records_analysed === i.stats.trade_count; })()"));
 check("timeline discloses different observation windows", await ev("document.querySelector('#main').innerText.includes('Different observation windows')"));
 const rowsBefore = await ev("document.querySelectorAll('tr.row').length");
 await ev("document.querySelector('[data-tlcat=\"SWAP_SELL\"]').click()");
@@ -137,7 +141,7 @@ check("copied report keeps coverage limits", reportCopy.includes("Trade coverage
 await ev("document.querySelector('#copyReport').click()"); await sleep(400);
 check("copy report gives feedback", await ev("document.querySelector('#toast').textContent.length > 0"));
 const exp = await ev("(() => { const e = window.__understory.exportPayload(window.__understory.state.inv); return { keys: Object.keys(e), hasSnap: 'snapshot_id' in e, meta: Object.keys(e.trades_meta), str: JSON.stringify(e).length, leak: /api[_-]?key|x-cg-pro|authorization|bearer/i.test(JSON.stringify(e)) }; })()");
-check("JSON export has period, observed window, retrieval status, LP coverage, findings, limitations", ["period", "trades_meta", "liquidity", "stats", "findings", "limitations", "export_meta"].every(k => exp.keys.includes(k)) && ["requested_period", "observed", "status", "is_partial", "anomalous"].every(k => exp.meta.includes(k)));
+check("JSON export has period, observed window, retrieval status, LP coverage, findings, limitations", ["period", "trades_meta", "liquidity", "stats", "findings", "limitations", "export_meta", "payload"].every(k => exp.keys.includes(k)) && ["requested_period", "observed", "status", "is_partial", "anomalous", "coverage", "retrieval"].every(k => exp.meta.includes(k)));
 check("JSON export has no credentials or snapshot id", !exp.leak && !exp.hasSnap);
 await shot("05-report.png");
 

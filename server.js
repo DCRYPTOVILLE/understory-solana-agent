@@ -3,6 +3,7 @@ import { gzipSync } from "node:zlib";
 import { readFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { runInvestigation, parseRange, buildAiContext, LIMITS } from "./lib/investigate.js";
+import { callWithRetry } from "./lib/retrieval.js";
 
 // Hosts inject environment variables directly. Locally, load .env if it exists (never overrides real env vars).
 if (typeof process.loadEnvFile === "function") {
@@ -19,15 +20,96 @@ const AI_MODEL =
   process.env.OPENAI_MODEL || "liquid/lfm-3-1.7b:free";
 // Stop paging trades after this long so the response lands before typical 30-60 s proxy timeouts.
 const INVESTIGATE_BUDGET_MS = Math.max(5000, Number(process.env.INVESTIGATE_BUDGET_MS) || 40000);
+const envInt = (name, fallback, min, max) => {
+  const raw = process.env[name];
+  const n = Number(raw);
+  return raw !== undefined && raw !== "" && Number.isFinite(n) ? Math.min(max, Math.max(min, Math.floor(n))) : fallback;
+};
+
+// Trade-retrieval budgets (see lib/retrieval.js). Concurrency is capped at 5 to stay well inside the provider's rate limit.
+const TRADE_LIMITS = {
+  ...LIMITS,
+  timeBudgetMs: INVESTIGATE_BUDGET_MS,
+  maxCalls: envInt("INVESTIGATE_MAX_CALLS", LIMITS.maxCalls, 1, 2000),
+  maxRecords: envInt("INVESTIGATE_MAX_RECORDS", LIMITS.maxRecords, 300, 250000),
+  concurrency: envInt("INVESTIGATE_CONCURRENCY", LIMITS.concurrency, 1, 5),
+  browserMaxTrades: envInt("INVESTIGATE_BROWSER_TRADES", LIMITS.browserMaxTrades, 100, 20000),
+  minCallGapMs: envInt("CG_MIN_CALL_GAP_MS", 150, 0, 5000)
+};
+
+// Abuse and memory protection. All limits are per process and in memory.
+const MAX_CONCURRENT_INVESTIGATIONS = envInt("INVESTIGATE_MAX_CONCURRENT", 2, 1, 10);
+const MEMORY_SOFT_LIMIT_MB = envInt("MEMORY_SOFT_LIMIT_MB", 400, 1, 8192);
+const RATE_LIMITS = {
+  investigate: envInt("RATE_LIMIT_INVESTIGATE_PER_MIN", 6, 1, 600),
+  ask: envInt("RATE_LIMIT_ASK_PER_MIN", 6, 1, 600),
+  token: envInt("RATE_LIMIT_TOKEN_PER_MIN", 20, 1, 600)
+};
+// Behind a reverse proxy (Render sets RENDER) the client address is the first X-Forwarded-For entry.
+const TRUST_PROXY = process.env.TRUST_PROXY
+  ? /^(1|true|yes)$/i.test(process.env.TRUST_PROXY)
+  : Boolean(process.env.RENDER);
+let activeInvestigations = 0;
+const rateBuckets = new Map();
+
 const AI_MAX_TOKENS = Math.max(256, Number(process.env.OPENAI_MAX_TOKENS) || 1200);
-const CG_BASE = "https://pro-api.coingecko.com/api/v3";
+const CG_BASE = (process.env.COINGECKO_BASE_URL || "https://pro-api.coingecko.com/api/v3").replace(/\/$/, "");
+
+function redact(text) {
+  let out = String(text ?? "");
+  for (const secret of [CG_KEY, AI_KEY]) {
+    if (secret && secret.length >= 8) out = out.split(secret).join("[redacted]");
+  }
+  return out;
+}
+
+function clientIp(req) {
+  if (TRUST_PROXY) {
+    const forwarded = String(req.headers["x-forwarded-for"] || "").split(",")[0].trim();
+    if (forwarded) return forwarded;
+  }
+  return req.socket?.remoteAddress || "unknown";
+}
+
+// Fixed one-minute window per client and route. Returns true (and responds) when the client is over its limit.
+function rateLimited(req, res, name) {
+  const now = Date.now();
+  const key = `${name}:${clientIp(req)}`;
+  let bucket = rateBuckets.get(key);
+  if (!bucket || bucket.resetAt <= now) {
+    bucket = { count: 0, resetAt: now + 60000 };
+    rateBuckets.set(key, bucket);
+  }
+  if (rateBuckets.size > 5000) {
+    for (const [k, v] of rateBuckets) if (v.resetAt <= now) rateBuckets.delete(k);
+    if (rateBuckets.size > 5000) for (const k of [...rateBuckets.keys()].slice(0, 1000)) rateBuckets.delete(k);
+  }
+  bucket.count++;
+  if (bucket.count <= RATE_LIMITS[name]) return false;
+  const retry = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
+  json(res, 429, { error: `Too many ${name} requests from this client. Try again in ${retry} s.`, retry_after_seconds: retry }, { "retry-after": String(retry) });
+  return true;
+}
+
+function withTimeout(promise, ms, message) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => { const e = new Error(message); e.statusCode = 504; reject(e); }, ms);
+      timer.unref?.();
+    })
+  ]).finally(() => clearTimeout(timer));
+}
 
 const snapshots = new Map();
 const SNAPSHOT_TTL = 2 * 60 * 60 * 1000;
 
-function json(res, status, data) {
-  const body = Buffer.from(JSON.stringify(data));
+function json(res, status, data, extraHeaders = {}) {
+  // Every response passes through redact(): an upstream error message that echoes a credential must never reach a client.
+  const body = Buffer.from(redact(JSON.stringify(data)));
   const headers = {
+    ...extraHeaders,
     "content-type": "application/json; charset=utf-8",
     "access-control-allow-origin": "*",
     "cache-control": "no-store",
@@ -46,7 +128,7 @@ function json(res, status, data) {
 
 function errorDetails(error) {
   return {
-    message: error?.message || "Unknown error",
+    message: redact(error?.message || "Unknown error"),
     code: error?.code || null
   };
 }
@@ -79,26 +161,48 @@ function extractRelationshipAddress(relationship) {
   return id.slice(id.indexOf("_") + 1) || null;
 }
 
-async function cg(path) {
+function parseRetryAfter(value) {
+  if (!value) return null;
+  const seconds = Number(value);
+  if (Number.isFinite(seconds)) return Math.max(0, Math.round(seconds * 1000));
+  const date = Date.parse(value);
+  return Number.isFinite(date) ? Math.max(0, date - Date.now()) : null;
+}
+
+// One attempt against CoinGecko. Retry, backoff and budgets live in lib/retrieval.js (callWithRetry).
+async function cg(path, { signal } = {}) {
   if (!CG_KEY) {
     throw new Error("CoinGecko API key is missing from .env");
   }
 
-  const response = await fetch(CG_BASE + path, {
-    headers: {
-      accept: "application/json",
-      "x-cg-pro-api-key": CG_KEY
-    },
-    signal: AbortSignal.timeout(30000)
-  });
+  const timeout = AbortSignal.timeout(30000);
+  let response;
+  let responseText;
 
-  const responseText = await response.text();
+  try {
+    response = await fetch(CG_BASE + path, {
+      headers: {
+        accept: "application/json",
+        "x-cg-pro-api-key": CG_KEY
+      },
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout
+    });
+    responseText = await response.text();
+  } catch (error) {
+    if (signal?.aborted) throw error;                     // cancelled by the retrieval budget, not a failure
+    const failure = new Error(
+      error?.name === "TimeoutError" ? "CoinGecko did not respond in time." : "Could not reach CoinGecko."
+    );
+    failure.transient = true;
+    throw failure;
+  }
+
   let data;
 
   try {
     data = responseText ? JSON.parse(responseText) : {};
   } catch {
-    throw new Error("CoinGecko returned an unreadable response.");
+    data = null;
   }
 
   if (!response.ok) {
@@ -108,11 +212,21 @@ async function cg(path) {
       `CoinGecko request failed (${response.status})`
     );
     failure.httpStatus = response.status;
+    failure.retryAfterMs = parseRetryAfter(response.headers.get("retry-after"));
+    throw failure;
+  }
+
+  if (data === null) {
+    const failure = new Error("CoinGecko returned an unreadable response.");
+    failure.transient = true;
     throw failure;
   }
 
   return data;
 }
+
+// Same call with bounded retry/backoff for 429, 5xx and network errors.
+const cgr = path => callWithRetry(cg, path, { maxRetries: 2, baseMs: 400 });
 
 function analyzePools(poolRows, searchedMint) {
   const poolResults = [];
@@ -339,7 +453,7 @@ async function tokenSnapshot(address) {
   ];
 
   const results = await Promise.allSettled(
-    paths.map(path => cg(path))
+    paths.map(path => cgr(path))
   );
 
   const gaps = {
@@ -366,9 +480,11 @@ async function tokenSnapshot(address) {
       `Price: ${gaps.price?.message || "Unknown error"}`
     ].join(" | ");
 
-    throw new Error(
+    const failure = new Error(
       `All CoinGecko requests failed. ${reasons}`
     );
+    failure.statusCode = 502;
+    throw failure;
   }
 
   const infoData =
@@ -504,6 +620,7 @@ INVESTIGATION MODE:
 - Never claim wallets coordinate, and never call a wallet malicious or a token a rug pull based on selling patterns.
 - Temporal proximity of events is not causation.
 - No buy, sell or hold advice.
+- RETRIEVAL: trade_retrieval.records_analysed is the number of trades every statistic is computed from; records_returned_to_browser is only what the UI can display. If trade_retrieval.coverage.fully_covered is false, state the covered percentage and quote the listed gaps verbatim; never restate, shorten or recompute gap timestamps, and never describe the dataset as the whole requested period.
 - COVERAGE: trade_retrieval.coverage_text states exactly what the trade records cover. If trade_retrieval.is_partial is true, say so first, quote the observed interval, and describe every trade statistic as applying to the retrieved records only, never to the whole requested period.
 - LIQUIDITY: only pools with status queried_* were queried. queried_empty means a successful query returned no events in the period. query_failed, not_queried_* and unsupported_dex mean unknown, never "none".
 - Liquidity event USD values are the COMBINED value of both pool assets. Do not attribute them to the investigated token alone; use investigated_token_amount for that.
@@ -754,6 +871,7 @@ const server = http.createServer(async (req, res) => {
       req.method === "GET" &&
       url.pathname === "/api/token"
     ) {
+      if (rateLimited(req, res, "token")) return;
       const address = url.searchParams.get("address");
       const snapshot = await tokenSnapshot(address);
       const snapshotId = storeSnapshot(snapshot);
@@ -768,31 +886,49 @@ const server = http.createServer(async (req, res) => {
       req.method === "GET" &&
       url.pathname === "/api/investigate"
     ) {
+      if (rateLimited(req, res, "investigate")) return;
       const address = url.searchParams.get("address");
       const range = parseRange(
         url.searchParams.get("from"),
         url.searchParams.get("to")
       );
-      const snapshot = await tokenSnapshot(address);
-      const investigation = await runInvestigation({
-        cg,
-        snapshot,
-        range,
-        limits: { ...LIMITS, timeBudgetMs: INVESTIGATE_BUDGET_MS }
-      });
-      // Only the compact evidence packet is kept for /api/ask; the full record set goes to the browser only.
-      const snapshotId = storeSnapshot(buildAiContext(investigation));
 
-      return json(res, 200, {
-        ...investigation,
-        snapshot_id: snapshotId
-      });
+      if (process.memoryUsage().rss / 1048576 > MEMORY_SOFT_LIMIT_MB) {
+        return json(res, 503, { error: "The server is low on memory. Try again shortly." }, { "retry-after": "15" });
+      }
+
+      if (activeInvestigations >= MAX_CONCURRENT_INVESTIGATIONS) {
+        return json(res, 503, { error: "The server is busy with other investigations. Try again in a few seconds." }, { "retry-after": "5" });
+      }
+
+      activeInvestigations++;
+
+      try {
+        const investigation = await withTimeout(
+          (async () => {
+            const snapshot = await tokenSnapshot(address);
+            return runInvestigation({ cg, snapshot, range, limits: TRADE_LIMITS });
+          })(),
+          INVESTIGATE_BUDGET_MS + 25000,
+          "The investigation took too long and was stopped. Try a shorter period."
+        );
+        // Only the compact evidence packet is kept for /api/ask; the bounded record set goes to the browser only.
+        const snapshotId = storeSnapshot(JSON.parse(redact(JSON.stringify(buildAiContext(investigation)))));
+
+        return json(res, 200, {
+          ...investigation,
+          snapshot_id: snapshotId
+        });
+      } finally {
+        activeInvestigations--;
+      }
     }
 
     if (
       req.method === "POST" &&
       url.pathname === "/api/ask"
     ) {
+      if (rateLimited(req, res, "ask")) return;
       const body = await readBody(req);
       const question = String(body.question || "").trim();
 
@@ -818,7 +954,15 @@ const server = http.createServer(async (req, res) => {
         });
       }
 
-      const result = await askAgent(snapshot, question);
+      let result;
+
+      try {
+        result = await askAgent(snapshot, question);
+      } catch (error) {
+        // askAgent builds its own user-facing messages, so they are safe to show.
+        error.statusCode = error.statusCode || 502;
+        throw error;
+      }
 
       return json(res, 200, result);
     }
@@ -854,15 +998,15 @@ const server = http.createServer(async (req, res) => {
     });
 
   } catch (error) {
-    console.error("Server error:", error);
+    console.error("Server error:", redact(error?.stack || error));
 
-    return json(
-      res,
-      error.statusCode || 500,
-      {
-        error: error.message || "Internal server error."
-      }
-    );
+    // Deliberate errors (statusCode) and upstream errors (httpStatus) carry safe messages; anything else does not.
+    const status = error?.statusCode || (error?.httpStatus ? 502 : 500);
+    const expose = Boolean(error?.statusCode || error?.httpStatus);
+
+    return json(res, status, {
+      error: expose ? redact(error.message) : "Internal server error."
+    });
   }
 });
 

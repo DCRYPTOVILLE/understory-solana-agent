@@ -49,7 +49,14 @@ Open http://localhost:3000. Health check: http://localhost:3000/api/health.
 | `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_MODEL` | OpenAI-compatible provider (OpenRouter by default) for the AI explanation. |
 | `OPENAI_MAX_TOKENS` | Optional. Default 1200. Raise it for reasoning models. |
 | `PORT` | Optional. Default 3000. Hosting platforms set this; the server listens on it on all interfaces. |
-| `INVESTIGATE_BUDGET_MS` | Optional. Default 40000. Trade pagination stops after this long and the dataset is marked partial, so a response lands before typical proxy timeouts. |
+| `INVESTIGATE_BUDGET_MS` | Optional. Default 40000. Trade retrieval stops after this long and the dataset is marked partial, so a response lands before typical proxy timeouts. |
+| `INVESTIGATE_MAX_CALLS` | Optional. Default 300. Maximum CoinGecko calls (retries included) per investigation. About 1 credit per call. |
+| `INVESTIGATE_MAX_RECORDS` | Optional. Default 60000. Retrieval stops starting new calls once this many unique trades are held. |
+| `INVESTIGATE_CONCURRENCY` | Optional. Default 5, maximum 5. Parallel time slices. |
+| `INVESTIGATE_BROWSER_TRADES` | Optional. Default 3000. Trade records sent to the browser; statistics always use every analysed record. |
+| `INVESTIGATE_MAX_CONCURRENT` | Optional. Default 2. Investigations running at once before new ones get HTTP 503. |
+| `RATE_LIMIT_INVESTIGATE_PER_MIN`, `RATE_LIMIT_ASK_PER_MIN`, `RATE_LIMIT_TOKEN_PER_MIN` | Optional. Per-client limits (defaults 6, 6, 20). Behind a proxy set `TRUST_PROXY=1` (Render is detected automatically). |
+| `MEMORY_SOFT_LIMIT_MB` | Optional. Default 400. New investigations are refused above this resident memory. |
 
 Keys are read only by the Node server. The browser never receives them, and the JSON export and copied report contain no credentials.
 
@@ -85,7 +92,7 @@ It has no wallet connection, program or payment features.
 - **Liquidity events** are available through this integration only for **PumpSwap** and **Meteora DAMM v2** pools, from May 2026 onwards. Pools on other DEXs are shown as unsupported. That is a coverage gap, not evidence that no liquidity was withdrawn.
 - Per-pool LP status is one of: unsupported DEX, not queried (application limit), not queried (pool does not contain the mint), query failed, queried with no events, queried with events, queried but incomplete. A supported DEX does not mean the pool was queried.
 - Pool discovery reads only the first page of pools returned by the provider. At most 8 supported pools are queried (highest reported liquidity first), up to 300 events each.
-- **Trades:** a request spans at most 30 days. Records arrive newest first and Understory retrieves at most **3,000** per investigation. When the cap is reached, or an API error stops pagination, the dataset is marked **partial** and every view states the interval actually covered. Example from a live run: *3,000 trade records retrieved (retrieval cap of 3,000 reached), covering 12 seconds of the requested 24.0 hours period.* Narrowing the period may improve coverage but does not guarantee complete retrieval.
+- **Trades:** a request spans at most 30 days. Retrieval uses cursor pagination in **adaptive parallel time slices** (at most 5 at once) inside a budget of API calls, records and time. If every slice finishes, the dataset is **complete**. If a budget is reached or a slice fails, it is marked **partial** and every view states the measured coverage (percentage of the requested period, uncovered gaps, observed start and end, slices complete/partial/failed, why retrieval stopped). Statistics, seller shares and findings use every analysed record; only a bounded subset (the largest sellers' transactions, the largest trades and the newest trades) is sent to the browser, and the timeline says so. Example from a live run: *10,920 trade records retrieved before the API-call budget of 40 calls was reached. 86.0% of the requested 3.0 hours period is covered.* Narrowing the period may improve coverage but does not guarantee complete retrieval.
 - **USD values:** missing valuations are counted and never treated as zero. Totals are marked partial or unavailable when needed. A liquidity event's USD value is the combined value of both pool assets.
 - **Anomalous trades:** requested with `include_anomalous=false` (the documented default). The provider does not report how many it withheld, so that count is shown as unknown. Any flagged record returned anyway is excluded and counted separately.
 - Sender addresses are transaction signers, not verified owners. Timing proximity is not causation.
@@ -105,7 +112,8 @@ The tests use fixtures shaped like the documented CoinGecko responses. They neve
 
 ```
 server.js               HTTP server, CoinGecko client, /api/token, /api/investigate, /api/ask, static files
-lib/investigate.js      Pool/LP/trade retrieval, normalisation, statistics, findings, AI evidence packet
+lib/investigate.js      Pool/LP/trade retrieval, normalisation, statistics, payload bounding, findings, AI evidence packet
+lib/retrieval.js        Budgeted time-sliced trade retrieval engine (retry, Retry-After, coverage accounting)
 public/core.js          Pure helpers shared by server, browser and tests (timeline merge, USD sums, coverage text)
 public/index.html|app.js|styles.css   Frontend (no framework, no build step)
 tests/                  Automated tests and fixtures

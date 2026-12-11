@@ -35,7 +35,9 @@ test("2 capped retrieval covering only seconds is marked partial and states the 
   assert.equal(inv.trades_meta.is_partial, true);
   assert.equal(inv.trades_meta.pages, 3);
   assert.equal(inv.trades_meta.observed.duration_ms, 2000);
-  assert.match(inv.trades_meta.coverage_text, /9 trade records retrieved \(retrieval cap of 9 reached\), covering 2 seconds/);
+  // Wording updated for slice-based retrieval: it names the budget that stopped retrieval and states measured coverage.
+  assert.match(inv.trades_meta.coverage_text, /9 trade records retrieved before the API-call budget of 3 calls was reached/);
+  assert.match(inv.trades_meta.coverage_text, /uncovered gap/);
   assert.match(inv.trades_meta.coverage_text, /of the requested 7\.0 days period/);
   assert.equal(inv.stats.is_partial, true);
   assert.equal(inv.stats.basis, "retrieved_records");
@@ -370,7 +372,7 @@ test("AI context carries period, observed window, coverage, errors and missing v
   const ctx = buildAiContext(inv);
   assert.deepEqual(ctx.requested_period, inv.period);
   assert.equal(ctx.trade_retrieval.is_partial, true);
-  assert.match(ctx.trade_retrieval.coverage_text, /covering/);
+  assert.match(ctx.trade_retrieval.coverage_text, /trade records retrieved before the API-call budget/);
   assert.ok(ctx.trade_retrieval.observed.earliest);
   assert.equal(ctx.trade_statistics_of_retrieved_records_only.sell_volume.status, "unavailable");
   assert.equal(ctx.liquidity_pools[0].status, "query_failed");

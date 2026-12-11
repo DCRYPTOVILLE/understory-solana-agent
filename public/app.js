@@ -136,7 +136,7 @@ function periodControls() {
     <label class="field">From<input type="datetime-local" id="pFrom" value="${esc(state.from)}" ${state.preset === "custom" ? "" : "disabled"}></label>
     <label class="field">To<input type="datetime-local" id="pTo" value="${esc(state.to)}" ${state.preset === "custom" ? "" : "disabled"}></label>
   </div>${err ? `<div class="note warn" style="margin-top:10px" role="alert">${esc(err)}</div>` : ""}
-  <p class="dim" style="font-size:12px;margin:8px 0 0">A longer period does not mean more data is retrieved: at most 3,000 trade records are fetched, newest first. The page always states what was actually covered.</p>`;
+  <p class="dim" style="font-size:12px;margin:8px 0 0">Trades are retrieved in parallel time slices inside a call, record and time budget. A busy token may not be covered end to end, and every page states exactly what was covered.</p>`;
 }
 
 function bindPeriod(root) {
@@ -147,7 +147,7 @@ function bindPeriod(root) {
 }
 
 /* ---------- API ---------- */
-const STEPS = ["Looking up token and pools", "Checking liquidity-event coverage", "Retrieving liquidity events", "Retrieving swap trades (up to 3,000 records)", "Calculating statistics"];
+const STEPS = ["Looking up token and pools", "Checking liquidity-event coverage", "Retrieving liquidity events", "Retrieving swap trades (parallel time slices, budgeted)", "Calculating statistics"];
 
 async function investigate(mint) {
   mint = (mint || "").trim();
@@ -215,13 +215,28 @@ function updateSteps() {
 }
 
 /** Requested period + what trade data really covers. Shown on every investigation view. */
+/** One line of retrieval accounting: calls, slices, records analysed vs returned, why retrieval stopped. */
+function retrievalLine(inv) {
+  const r = inv.trades_meta?.retrieval, p = inv.payload;
+  if (!r) return "";
+  const sl = r.slices || {};
+  const reason = { complete: "the whole period was covered", time_budget: "time budget reached", call_budget: "API-call budget reached", record_budget: "record cap reached", slice_errors: "API errors on some slices", error: "API error", incomplete: "retrieval incomplete" }[r.stop_reason] || r.stop_reason;
+  const bits = [
+    `${r.calls} API call${r.calls === 1 ? "" : "s"} in ${(r.elapsed_ms / 1000).toFixed(1)} s${r.retries ? ` (${r.retries} retried${r.rate_limited ? `, ${r.rate_limited} rate-limited` : ""})` : ""}`,
+    `slices: ${sl.total} (${sl.completed} complete, ${sl.split} split, ${sl.partial} partial, ${sl.failed} failed, ${sl.not_started} not started)`,
+    p ? `records: ${p.records_analysed.toLocaleString()} analysed, ${p.records_returned.toLocaleString()} returned to this browser` : null,
+    `stopped: ${reason}`
+  ].filter(Boolean);
+  return `<br><span class="dim">Retrieval: ${esc(bits.join(" · "))}.</span>`;
+}
 function periodBanner(inv) {
   const tm = tradeMeta(inv);
   const cls = tm.is_partial || tm.status === "error" ? "warn" : "";
   return `<div class="note ${cls}">
     <b>Requested period:</b> <span class="mono">${esc(fmtTsPlain(inv.period?.from))}</span> → <span class="mono">${esc(fmtTsPlain(inv.period?.to))}</span> (UTC)<br>
     <b>${tm.is_partial ? "Partial trade data. " : "Trade coverage. "}</b>${esc(tm.coverage_text)}
-    ${tm.is_partial ? `<br><span class="dim">Records are returned newest first. Narrowing the period may improve coverage but does not guarantee complete retrieval.</span>` : ""}
+    ${tm.is_partial ? `<br><span class="dim">Narrowing the period may improve coverage but does not guarantee complete retrieval.</span>` : ""}
+    ${retrievalLine(inv)}
   </div>`;
 }
 function inWindow(iso, win, inv) {
@@ -294,7 +309,7 @@ function viewDashboard() {
       <ul class="plain">
         <li>Network: Solana, via CoinGecko API on-chain (GeckoTerminal) data.</li>
         <li><b>Liquidity events:</b> PumpSwap and Meteora DAMM v2 pools only. All other DEX pools are marked <i>unavailable</i>.</li>
-        <li><b>Swap trades:</b> up to 30 days per request, newest first, capped at 3,000 records. A capped result covers only part of the period and is labelled partial.</li>
+        <li><b>Swap trades:</b> up to 30 days per request, retrieved in parallel time slices within a call, record and time budget. If a budget is reached the result is labelled partial and the uncovered parts are shown.</li>
         <li>Liquidity-event history starts May 2026.</li>
       </ul>
       <a href="#/methodology">Read the full methodology →</a>
@@ -443,7 +458,9 @@ function volumeChart(series, stepMs) {
     ${ticks.map(v => `<line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" stroke="#232b28"/><text x="${L - 6}" y="${y(v) + 3}" text-anchor="end">$${fmtAx(v)}</text>`).join("")}
     ${series.map((s, i) => {
       const x = L + i * bw, w = Math.max(1, bw * .38);
-      return `<g><title>${esc(fmtTsPlain(s.t))}\nSells: ${s.sells} (valued ${s.sell_valued}; ${usd(s.sell_usd)}), ${s.sellers} distinct sellers\nBuys: ${s.buys} (valued ${s.buy_valued}; ${usd(s.buy_usd)})\nBars sum only records that carry a USD value.</title>
+      const shade = s.coverage === "none" ? `<rect x="${x}" y="${T}" width="${bw}" height="${H - B - T}" fill="#2b302e" opacity=".55"/>` : s.coverage === "partial" ? `<rect x="${x}" y="${T}" width="${bw}" height="${H - B - T}" fill="#2b302e" opacity=".25"/>` : "";
+      const gapNote = s.coverage === "none" ? "\nNo records were retrieved for this part of the period." : s.coverage === "partial" ? "\nOnly part of this interval was retrieved." : "";
+      return `<g>${shade}<title>${esc(fmtTsPlain(s.t))}${esc(gapNote)}\nSells: ${s.sells} (valued ${s.sell_valued}; ${usd(s.sell_usd)}), ${s.sellers} distinct sellers\nBuys: ${s.buys} (valued ${s.buy_valued}; ${usd(s.buy_usd)})\nBars sum only records that carry a USD value.</title>
       <rect x="${x + bw * .1}" y="${y(s.buy_usd)}" width="${w}" height="${H - B - y(s.buy_usd)}" fill="#7fb2ff" opacity=".85"/>
       <rect x="${x + bw * .1 + w + 1}" y="${y(s.sell_usd)}" width="${w}" height="${H - B - y(s.sell_usd)}" fill="#f0a35c"/>
       ${i % labelEvery === 0 ? `<text x="${x + bw / 2}" y="${H - 10}" text-anchor="middle">${esc(fmtLbl(s.t))}</text>` : ""}</g>`;
@@ -471,7 +488,7 @@ function viewSells() {
     <p class="lede" style="margin:0">Direction is measured against the investigated mint: a <b>sell</b> sends the token, a <b>buy</b> receives it. Provider-flagged anomalous trades are excluded${tm.anomalous?.returned_flagged_and_excluded_by_app ? ` (${tm.anomalous.returned_flagged_and_excluded_by_app} flagged records excluded by Understory)` : ""}.</p></div></div>
   ${periodBanner(inv)}
   ${s.trade_count === 0 ? `<div class="panel empty"><h2>No swap records returned</h2><p>The provider returned no trades for this token in the requested period. Missing records are not the same as zero trading.</p></div>` : `
-  <div class="note ${tm.is_partial ? "warn" : ""}"><b>Statistics from ${s.trade_count.toLocaleString()} retrieved records</b>${win.from ? ` covering <span class="mono">${esc(fmtTsPlain(win.from))}</span> → <span class="mono">${esc(fmtTsPlain(win.to))}</span> (${esc(fmtDuration(win.duration_ms))})` : ""}. ${tm.is_partial ? "These figures describe only that window, not the whole requested period." : ""}</div>
+  <div class="note ${tm.is_partial ? "warn" : ""}"><b>Statistics from ${s.trade_count.toLocaleString()} retrieved records</b> (every analysed record${inv.payload?.bounded ? `; only ${inv.payload.records_returned.toLocaleString()} were sent to this browser` : ""})${win.from ? `, observed ${tm.coverage && tm.is_partial ? "between" : "covering"} <span class="mono">${esc(fmtTsPlain(win.from))}</span> → <span class="mono">${esc(fmtTsPlain(win.to))}</span> (${esc(fmtDuration(win.duration_ms))})` : ""}. ${tm.coverage ? `${(tm.coverage.fraction * 100).toFixed(tm.coverage.fraction > 0 && tm.coverage.fraction < 0.1 ? 2 : 1)}% of the requested period is covered.` : ""} ${tm.is_partial ? "These figures describe only the covered parts, not the whole requested period." : ""}</div>
   <div class="grid g4" style="margin-bottom:12px">
     ${stat("Buy transactions", s.buy_count.toLocaleString(), "calc", basis)}
     ${stat("Sell transactions", s.sell_count.toLocaleString(), "calc", basis)}
@@ -484,7 +501,7 @@ function viewSells() {
   </div>
   <div class="note ${sc.status === "partial" || sc.status === "unavailable" ? "warn" : ""}">Seller shares use only sell records that carry a USD value and a sender address (${sc.valued_sell_count ?? 0} of ${sc.sell_count ?? 0} sells; ${isNum(sc.observed_sell_volume_usd) ? fmtUsd(sc.observed_sell_volume_usd) : "no"} observed). ${sc.status === "partial" ? "Missing valuations are not zero; shares are partial." : ""} Sender address is the transaction signer, not a verified owner. ${s.unclassified_count ? `${s.unclassified_count} record(s) could not be classified as buy or sell.` : ""}</div>
   <div class="panel"><h3>Buy and sell volume over the covered interval ${tag("calc", "CALC")}</h3>
-    <div class="legend"><span><i style="background:var(--buy)"></i>Buy volume (USD)</span><span><i style="background:var(--sell)"></i>Sell volume (USD)</span><span class="dim">${esc(s.series_window?.basis === "observed_interval" ? "Axis spans the observed trade interval only, not the requested period." : "Axis spans the requested period.")} Bar width = ${esc(fmtDuration(s.time_bucket_ms))}. Hover for counts. Bars sum valued records only.</span></div>
+    <div class="legend"><span><i style="background:var(--buy)"></i>Buy volume (USD)</span><span><i style="background:var(--sell)"></i>Sell volume (USD)</span><span class="dim">${esc(s.series_window?.basis === "observed_interval" ? "Axis spans the observed trade interval only, not the requested period." : "Axis spans the requested period.")} Bar width = ${esc(fmtDuration(s.time_bucket_ms))}. Hover for counts. Bars sum valued records only. Shaded columns: not retrieved.</span></div>
     ${volumeChart(s.series || [], s.time_bucket_ms)}</div>
   <div class="grid g2">
     <div class="panel"><h3>Transaction-size distribution ${tag("calc", "CALC")}</h3>
@@ -520,12 +537,13 @@ function viewTimeline() {
   <div class="page-head"><div><div class="eyebrow">Exit timeline</div><h1 style="font-size:30px">Chronological activity</h1>
     <p class="lede" style="margin:0">Liquidity events and swaps merged by timestamp, newest first (ties: higher block, removals before additions before sells before buys). Proximity in time does not establish causation.</p></div></div>
   ${periodBanner(inv)}
-  <div class="note ${sum.severity}"><b>Different observation windows.</b> Liquidity events: ${esc(sum.text)} Swaps: ${tm.observed?.earliest ? `retrieved records span <span class="mono">${esc(fmtTsPlain(tm.observed.earliest))}</span> → <span class="mono">${esc(fmtTsPlain(tm.observed.latest))}</span>${tm.is_partial ? ", which is only part of the requested period; an absence of swaps outside that span is not evidence of no swaps" : ""}.` : "no swap records were retrieved."}</div>
+  <div class="note ${sum.severity}"><b>Different observation windows.</b> ${inv.payload?.bounded ? "" : ""}Liquidity events: ${esc(sum.text)} Swaps: ${tm.observed?.earliest ? `retrieved records span <span class="mono">${esc(fmtTsPlain(tm.observed.earliest))}</span> → <span class="mono">${esc(fmtTsPlain(tm.observed.latest))}</span>${tm.is_partial ? ", which is only part of the requested period; an absence of swaps outside that span is not evidence of no swaps" : ""}.` : "no swap records were retrieved."}</div>
+  ${inv.payload?.bounded ? `<div class="note warn"><b>This timeline shows a subset.</b> ${inv.payload.records_returned.toLocaleString()} of ${inv.payload.records_analysed.toLocaleString()} analysed trade records were sent to your browser (${esc(inv.payload.bound_rule)}). Statistics, seller shares and findings use all ${inv.payload.records_analysed.toLocaleString()}. Missing rows here are not missing from the analysis.</div>` : ""}
   <div class="panel flush">
     <div class="panel-head"><div class="filters">
       ${Object.entries(CAT).map(([k, v]) => `<label class="chk"><input type="checkbox" data-tlcat="${k}" ${f.cats[k] ? "checked" : ""}> ${tag(v.cls, v.label)} <span class="dim">${catCount[k].toLocaleString()}</span></label>`).join("")}
       ${winSelect("tlWin", f.win)}
-    </div><span class="muted">${events.length.toLocaleString()} of ${allEvents.length.toLocaleString()} retrieved events match the filters${hidden.length ? `<br><span class="dim">Hidden by filter: ${esc(hidden.join(", "))}</span>` : ""}</span></div>
+    </div><span class="muted">${events.length.toLocaleString()} of ${allEvents.length.toLocaleString()} ${inv.payload?.bounded ? "returned" : "retrieved"} events match the filters${hidden.length ? `<br><span class="dim">Hidden by filter: ${esc(hidden.join(", "))}</span>` : ""}</span></div>
     ${!events.length ? `<div class="empty"><h2>No events match</h2><p>Adjust the categories or time window. Absence of rows reflects only the retrieved records and the filters applied.</p></div>` : `
     <div class="tbl-wrap"><table><thead><tr><th>Category</th><th>Timestamp</th><th>Wallet / sender</th><th class="num">Amount (investigated + other for LP)</th><th class="num">USD value</th><th>Pool</th><th>Transaction</th></tr></thead><tbody>
     ${pg.items.map(e => `<tr class="row ${CAT[e.category]?.cls || ""}" data-row="${esc(e.id)}"><td>${catTag(e.category)}</td><td class="mono">${fmtTs(e.timestamp)}</td><td>${addr(e.wallet)}</td><td class="num">${amt(e)}</td><td class="num">${fmtUsd(e.usd_value)}${e.category.startsWith("LP") ? ' <span class="dim" title="combined value of both assets">(both)</span>' : ""}</td><td>${addr(e.pool_address)}</td><td>${txRef(e.tx_hash)}</td></tr>${expandRow(e.id, 7, e.category.startsWith("LP") ? lpDetail(e) : swapDetail(e, inv))}`).join("")}
@@ -542,6 +560,8 @@ function reportText(inv) {
     `Token: ${inv.token?.name || "unavailable"} (${inv.token?.symbol || "unavailable"})`, `Mint: ${inv.mint}`, "Network: Solana",
     `Requested period (UTC): ${inv.period?.from} to ${inv.period?.to}`,
     `Trade coverage: ${tm.coverage_text}`,
+    tm.retrieval ? `Trade retrieval: ${tm.retrieval.calls} API calls, slices ${tm.retrieval.slices.total} (${tm.retrieval.slices.completed} complete, ${tm.retrieval.slices.partial} partial, ${tm.retrieval.slices.failed} failed, ${tm.retrieval.slices.not_started} not started), stopped: ${tm.retrieval.stop_reason}` : null,
+    inv.payload ? `Records: ${inv.payload.records_analysed} analysed, ${inv.payload.records_returned} returned to the browser${inv.payload.bounded ? ` (${inv.payload.bound_rule}); statistics use all analysed records` : ""}` : null,
     `Liquidity coverage: ${sum.text}`,
     `Generated: ${inv.generated_at}`, "");
   L.push("LIQUIDITY POOL STATUS");
@@ -565,13 +585,12 @@ function viewReport() {
   const ev = lpEvents(inv);
   const { removals: removes, additions: adds, timeline_total, reconciles } = reportEvidence(inv);
   const firstRem = removes.length ? removes[removes.length - 1] : null;      // events are newest-first
-  const sells = (inv.trades || []).filter(t => t.kind === "sell");
-  const firstSell = sells.length ? sells[sells.length - 1] : null;
+  const firstSell = s?.sell_window ? { timestamp: s.sell_window.earliest } : null;   // from every analysed record, not the browser subset
   const kindTag = k => k === "observation" ? tag("add", "OBSERVATION") : k === "calculation" ? tag("calc", "CALCULATION") : tag("na", "UNKNOWN");
   const sumVal = a => { const v = a.filter(e => isNum(e.usd_value)); return v.length ? fmtUsd(v.reduce((x, e) => x + e.usd_value, 0)) + (v.length < a.length ? ` <span class="tag warn">PARTIAL ${v.length}/${a.length}</span>` : "") : (a.length ? NA : "—"); };
   const lpRow = e => `<tr><td>${catTag(e.category)}</td><td class="mono">${esc(fmtTsPlain(e.timestamp))}</td><td>${addr(e.wallet)}</td><td class="num">${lpAmountCell(e)}</td><td class="num">${fmtUsd(e.usd_value)}</td><td>${txRef(e.tx_hash)}</td></tr>`;
   const lpTable = (a, label) => a.length ? `<div class="tbl-wrap"><table><thead><tr><th>${label}</th><th>Time</th><th>Sender</th><th class="num">Investigated + other asset</th><th class="num">Combined USD</th><th>Tx</th></tr></thead><tbody>${a.slice(0, 25).map(lpRow).join("")}</tbody></table></div>${a.length > 25 ? `<p class="dim" style="font-size:12px">Showing 25 of ${a.length}. See Liquidity events for all.</p>` : ""}` : `<p class="muted">${sum.queried ? `None returned for the queried pools in the period.` : "Unavailable: no pool was queried."}</p>`;
-  const refs = (tm.observed?.earliest) ? `Trade records ${tm.in_period_count.toLocaleString()} retrieved; LP events ${ev.length}; timeline entries ${timeline_total.toLocaleString()} (= ${ev.length} + ${(inv.trades || []).length}${reconciles ? "" : "; DOES NOT RECONCILE"}).` : `LP events ${ev.length}; no trade records.`;
+  const refs = (tm.observed?.earliest) ? `Trade records: ${tm.in_period_count.toLocaleString()} analysed, ${(inv.trades || []).length.toLocaleString()} returned to the browser; LP events ${ev.length}; timeline entries in this view ${timeline_total.toLocaleString()} (= ${ev.length} + ${(inv.trades || []).length}${reconciles ? "" : "; DOES NOT RECONCILE"})${inv.payload?.bounded ? `; ${inv.timeline_total_analysed?.toLocaleString()} when all analysed records are counted` : ""}.` : `LP events ${ev.length}; no trade records.`;
   return `
   <div class="page-head"><div><div class="eyebrow">Investigation report</div><h1 style="font-size:30px">Evidence summary</h1>
     <p class="lede" style="margin:0">Descriptive findings generated deterministically from the retrieved records. They are not accusations, scores or recommendations.</p></div>
@@ -588,7 +607,7 @@ function viewReport() {
     ${lpTable(removes, "Removals")}${lpTable(adds, "Additions")}
     <a href="#/liquidity">All liquidity events →</a></div>
   <div class="panel report-sec"><h3>4 · Buy / sell activity ${tm.is_partial ? tag("warn", "PARTIAL") : ""}</h3>
-    ${s ? `<p>${esc(tm.coverage_text)}</p><p>Buys <b>${s.buy_count}</b> (${fmtVal(s.buy_volume)}) · Sells <b>${s.sell_count}</b> (${fmtVal(s.sell_volume)})</p><p class="muted">Statistics describe the retrieved records${tm.is_partial ? " only, not the whole requested period" : ""}.</p>` : `<p>${NA}</p><p class="muted">${esc(tm.coverage_text)}</p>`}
+    ${s ? `<p>${esc(tm.coverage_text)}</p><p>Buys <b>${s.buy_count}</b> (${fmtVal(s.buy_volume)}) · Sells <b>${s.sell_count}</b> (${fmtVal(s.sell_volume)})</p><p class="muted">Statistics describe every analysed record${tm.is_partial ? ", which cover only part of the requested period" : ""}${inv.payload?.bounded ? `; ${inv.payload.records_returned.toLocaleString()} of ${inv.payload.records_analysed.toLocaleString()} records were sent to the browser` : ""}.</p>` : `<p>${NA}</p><p class="muted">${esc(tm.coverage_text)}</p>`}
     <a href="#/sells">Sell-flow analysis →</a></div>
   <div class="panel report-sec"><h3>5 · Seller distribution</h3>
     ${s && s.sell_count ? `<p>${s.distinct_sellers.toLocaleString()} distinct sender addresses in the retrieved records. Largest sender: ${fmtPct(s.seller_concentration?.largest_seller?.share_of_observed_sell_volume)} of observed sell volume. Top 3: ${fmtPct(s.seller_concentration?.top3_share)}. Top 5: ${fmtPct(s.seller_concentration?.top5_share)}.</p><p class="muted">Shares cover ${s.seller_concentration?.valued_sell_count}/${s.seller_concentration?.sell_count} sells that carry a USD value. A fragmented or concentrated pattern describes the retrieved records. It is not evidence that addresses are related or coordinated.</p>` : `<p>${NA}</p>`}</div>
@@ -626,7 +645,9 @@ function viewMethodology() {
     <div class="panel"><h3>Swap trades</h3><ul class="plain">
       <li>Endpoint: CoinGecko API <span class="mono">/onchain/networks/solana/tokens/{mint}/trades/range</span>, across all pools, requested with UNIX-second boundaries.</li>
       <li>A request may span at most <b>30 days</b>.</li>
-      <li>Records arrive newest first. Retrieval stops at 3,000 records or on an API error; either marks the dataset <b>partial</b> and the app states the exact interval covered.</li>
+      <li>Each cursor chain returns records newest first. After a few pages the rest of the window is split into disjoint time slices sized from the observed trade density and retrieved in parallel (at most 5), with retries for 429/5xx that honour <span class="mono">Retry-After</span>.</li>
+      <li>Retrieval stops when the window is covered or a budget (API calls, records, time) is exhausted, or on an API error. Anything but full coverage marks the dataset <b>partial</b> and the app states the measured coverage and the uncovered gaps.</li>
+      <li>Statistics, seller shares and findings use every analysed record. Only a bounded subset of records (the largest sellers' transactions, the largest trades and the newest trades) is sent to your browser.</li>
       <li>Records outside the requested period and duplicate ids are removed. Anomalous trades are excluded (include_anomalous=false).</li>
       <li>Direction: sell = investigated mint is sent; buy = it is received.</li>
       <li>Missing USD values are counted separately and never treated as zero.</li></ul></div>
@@ -646,7 +667,7 @@ function viewMethodology() {
   <div class="panel"><h3>Integration status</h3><div class="tbl-wrap"><table><tbody>
     <tr><td>Token lookup &amp; pool discovery</td><td>${tag("add", "LIVE")}</td><td class="muted">/api/investigate</td></tr>
     <tr><td>Liquidity events</td><td>${tag("add", "LIVE")}</td><td class="muted">PumpSwap, Meteora DAMM v2 only</td></tr>
-    <tr><td>Token trades</td><td>${tag("add", "LIVE")}</td><td class="muted">30-day window, 3,000 record cap</td></tr>
+    <tr><td>Token trades</td><td>${tag("add", "LIVE")}</td><td class="muted">30-day window, budgeted parallel slices, bounded browser payload</td></tr>
     <tr><td>AI explanation</td><td>${tag("add", "LIVE")}</td><td class="muted">server-side OpenAI-compatible client (OpenRouter)</td></tr>
     <tr><td>Unsupported-DEX LP events</td><td>${tag("na", "UNAVAILABLE")}</td><td class="muted">awaiting a data source</td></tr>
     <tr><td>Wallet relationship / funding analysis</td><td>${tag("na", "NOT IMPLEMENTED")}</td><td class="muted">no coordination claims are made</td></tr>
@@ -664,8 +685,9 @@ function statusText() {
   if (!inv) return "";
   const tm = tradeMeta(inv);
   const lp = lpEvents(inv).length;
-  const tr = (inv.trades || []).length;
-  return `${inv.token?.symbol || short(inv.mint)} · retrieved: ${lp} LP events, ${tr.toLocaleString()} swap records${tm.is_partial ? " (partial window)" : ""}`;
+  const analysed = inv.payload?.records_analysed ?? (inv.trades || []).length;
+  const returned = inv.payload?.records_returned ?? analysed;
+  return `${inv.token?.symbol || short(inv.mint)} · retrieved: ${lp} LP events, ${analysed.toLocaleString()} swap records analysed${returned < analysed ? ` (${returned.toLocaleString()} in this view)` : ""}${tm.is_partial ? " (partial window)" : ""}`;
 }
 
 function render() {
@@ -711,7 +733,7 @@ function exportPayload(inv) {
     export_meta: {
       product: "Understory — Solana Exit Forensics",
       exported_at: new Date().toISOString(),
-      notes: "trades_meta.requested_period is what the user asked for; trades_meta.observed is what the retrieved records actually cover. Statistics describe retrieved records only. Missing USD values are counted, never treated as zero.",
+      notes: "trades_meta.requested_period is what the user asked for; trades_meta.observed is what the retrieved records actually cover. Statistics describe every analysed record (payload.records_analysed); the trades array holds only the records returned to the browser (payload.records_returned). trades_meta.coverage states which parts of the requested period were actually retrieved. Missing USD values are counted, never treated as zero.",
       attribution: "On-chain data provided by GeckoTerminal (https://www.geckoterminal.com). Powered by CoinGecko API (https://www.coingecko.com/en/api/)."
     },
     ...data,

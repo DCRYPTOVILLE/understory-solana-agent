@@ -15,7 +15,7 @@ const inv = (cfg, snap, limits = {}) => runInvestigation({ cg: fakeCg(cfg), snap
 test("every retrieved trade, buys and sells, is one timeline entry; the default filter only hides buys", async () => {
   const rows = Array.from({ length: 3000 }, (_, i) => tradeRow({ n: i + 1, at: RANGE.to - i * 100, kind: i % 5 < 2 ? "buy" : "sell" }));
   const pages = []; for (let i = 0; i < rows.length; i += 300) pages.push(rows.slice(i, i + 300));
-  const r = await inv({ trades: pages, lp: { PoolA: [[lpRow({ n: 1, at: RANGE.to - 5 }), lpRow({ n: 2, at: RANGE.to - 6, kind: "add" }), lpRow({ n: 3, at: RANGE.to - 7 })]] } }, snapshot(), { tradeMaxPages: 10 });
+  const r = await inv({ trades: pages, lp: { PoolA: [[lpRow({ n: 1, at: RANGE.to - 5 }), lpRow({ n: 2, at: RANGE.to - 6, kind: "add" }), lpRow({ n: 3, at: RANGE.to - 7 })]] } }, snapshot(), { tradeMaxPages: 10, splitAfterPages: 1000 });   // this fixture ignores time windows, so keep one cursor chain
   assert.equal(r.trades.length, 3000);
   assert.equal(r.stats.buy_count + r.stats.sell_count, 3000);
   const tl = mergeTimeline(r.liquidity.events, r.trades);
@@ -83,7 +83,7 @@ test("a trade-pagination time budget marks the dataset partial instead of hangin
   const r = await runInvestigation({ cg: slow, snapshot: snapshot([pool({ dex: "raydium" })]), range: RANGE, limits: { ...LIMITS, timeBudgetMs: 50 }, now: NOW });
   assert.equal(r.trades_meta.status, "partial_time");
   assert.equal(r.trades_meta.is_partial, true);
-  assert.ok(r.trades_meta.pages >= 1 && r.trades_meta.pages < LIMITS.tradeMaxPages);
+  assert.ok(r.trades_meta.pages >= 1 && r.trades_meta.pages < LIMITS.maxCalls);
   assert.match(r.trades_meta.coverage_text, /time budget/);
   assert.equal(r.stats.is_partial, true);
   assert.ok(r.findings.some(f => f.code === "TRADE_COVERAGE_PARTIAL"));

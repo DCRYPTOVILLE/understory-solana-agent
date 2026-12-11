@@ -120,6 +120,21 @@ export function summarizeLpCoverage(coverage = []) {
   return { total, counts: c, queried, text, severity, any_gap: partialOrGap > 0 };
 }
 
+/** Is the UNIX-second instant covered by any of the merged [from,to] second-intervals? */
+export function isCoveredAtSec(intervals, sec) {
+  return Array.isArray(intervals) && intervals.some(([a, b]) => sec >= a && sec <= b);
+}
+
+/** 'full' | 'partial' | 'none': how much of [fromMs, toMs) the covered second-intervals cover. */
+export function coverageOfWindow(intervals, fromMs, toMs) {
+  if (!Array.isArray(intervals)) return "full";
+  const a = Math.floor(fromMs / 1000), b = Math.ceil(toMs / 1000) - 1;
+  if (b < a) return "full";
+  let covered = 0;
+  for (const [x, y] of intervals) { const lo = Math.max(a, x), hi = Math.min(b, y); if (hi >= lo) covered += hi - lo + 1; }
+  return covered >= b - a + 1 ? "full" : covered > 0 ? "partial" : "none";
+}
+
 /** Human-readable statement of what the trade dataset actually covers. */
 export function describeTradeCoverage(meta) {
   if (!meta) return "Trade coverage unknown.";
@@ -129,6 +144,36 @@ export function describeTradeCoverage(meta) {
   const obs = meta.observed;
   const dur = obs?.earliest ? fmtDuration(Date.parse(obs.latest) - Date.parse(obs.earliest)) : null;
   const span = obs?.earliest ? `${fmtIso(obs.earliest)} to ${fmtIso(obs.latest)}` : null;
+
+  // Slice-based retrieval reports measured coverage instead of a single observed interval.
+  if (meta.coverage) {
+    const c = meta.coverage;
+    const pct = `${(c.fraction * 100).toFixed(c.fraction > 0 && c.fraction < 0.1 ? 2 : 1)}%`;
+    const coveredDur = fmtDuration(c.covered_seconds * 1000);
+    const gaps = c.gap_count ? `${c.gap_count} uncovered gap${c.gap_count === 1 ? "" : "s"}` : "no uncovered gaps";
+    const tail = `${pct} of the requested ${reqDur} period is covered (${coveredDur}), with ${gaps}. ` +
+      (obs?.earliest ? `Observed records span ${span}. ` : "") + "Statistics describe only the covered parts.";
+    const r = meta.retrieval || {};
+    switch (meta.status) {
+      case "complete":
+        return `${n} trade records retrieved; the full requested ${reqDur} period is covered${r.calls ? ` (${r.calls} API call${r.calls === 1 ? "" : "s"})` : ""}.`;
+      case "empty":
+        return `No trade records were returned for the requested ${reqDur} period.`;
+      case "error":
+        return `Trade retrieval failed and no records were retrieved${meta.error?.message ? ` (${meta.error.message})` : ""}.`;
+      case "partial_time":
+        return `${n} trade records retrieved before the time budget${r.budget?.time_ms ? ` of ${Math.round(r.budget.time_ms / 1000)} s` : ""} was reached. ${tail}`;
+      case "partial_error":
+        return `${n} trade records retrieved before an API error stopped retrieval of ${meta.retrieval?.slices?.failed || "part"} of the period${meta.error?.message ? ` (${meta.error.message})` : ""}. ${tail}`;
+      case "partial_cap":
+        return meta.stop_reason === "call_budget"
+          ? `${n} trade records retrieved before the API-call budget${r.budget?.calls ? ` of ${r.budget.calls} calls` : ""} was reached. ${tail}`
+          : `${n} trade records retrieved before the record cap${r.budget?.records ? ` of ${r.budget.records.toLocaleString("en-US")}` : ""} was reached. ${tail}`;
+      default:
+        return "Trade coverage unknown.";
+    }
+  }
+
   switch (meta.status) {
     case "complete":
       return `${n} trade records retrieved. Retrieval finished within limits for the full requested ${reqDur} period.`;
