@@ -1,5 +1,5 @@
 /* Understory frontend. Talks only to this server's /api/* routes; no credentials live here. */
-import { LP_STATUS_LABEL, fmtDuration, mergeTimeline, pageSlice, reportEvidence, summarizeLpCoverage } from "/core.js";
+import { LP_STATUS_LABEL, formatCoveragePercent, fmtDuration, mergeTimeline, pageSlice, reportEvidence, summarizeLpCoverage } from "/core.js";
 
 const EXAMPLE_MINT = "So11111111111111111111111111111111111111112";
 const MINT_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
@@ -220,11 +220,12 @@ function retrievalLine(inv) {
   const r = inv.trades_meta?.retrieval, p = inv.payload;
   if (!r) return "";
   const sl = r.slices || {};
-  const reason = { complete: "the whole period was covered", time_budget: "time budget reached", call_budget: "API-call budget reached", record_budget: "record cap reached", slice_errors: "API errors on some slices", error: "API error", incomplete: "retrieval incomplete" }[r.stop_reason] || r.stop_reason;
+  const reason = { complete: "the whole period was covered", time_budget: "time budget reached or cancelled", provider_bounds_violation: "provider returned records outside the requested slice", call_budget: "API-call budget reached", record_budget: "record cap reached", slice_errors: "API errors on some slices", error: "API error", incomplete: "retrieval incomplete" }[r.stop_reason] || r.stop_reason;
   const bits = [
     `${r.calls} API call${r.calls === 1 ? "" : "s"} in ${(r.elapsed_ms / 1000).toFixed(1)} s${r.retries ? ` (${r.retries} retried${r.rate_limited ? `, ${r.rate_limited} rate-limited` : ""})` : ""}`,
     `slices: ${sl.total} (${sl.completed} complete, ${sl.split} split, ${sl.partial} partial, ${sl.failed} failed, ${sl.not_started} not started)`,
     p ? `records: ${p.records_analysed.toLocaleString()} analysed, ${p.records_returned.toLocaleString()} returned to this browser` : null,
+    inv.provider_calls ? `provider calls (all endpoints, retries included): ${inv.provider_calls?.total ?? r.calls} of ${inv.provider_calls?.max_calls ?? "?"} allowed` : null,
     `stopped: ${reason}`
   ].filter(Boolean);
   return `<br><span class="dim">Retrieval: ${esc(bits.join(" · "))}.</span>`;
@@ -488,7 +489,7 @@ function viewSells() {
     <p class="lede" style="margin:0">Direction is measured against the investigated mint: a <b>sell</b> sends the token, a <b>buy</b> receives it. Provider-flagged anomalous trades are excluded${tm.anomalous?.returned_flagged_and_excluded_by_app ? ` (${tm.anomalous.returned_flagged_and_excluded_by_app} flagged records excluded by Understory)` : ""}.</p></div></div>
   ${periodBanner(inv)}
   ${s.trade_count === 0 ? `<div class="panel empty"><h2>No swap records returned</h2><p>The provider returned no trades for this token in the requested period. Missing records are not the same as zero trading.</p></div>` : `
-  <div class="note ${tm.is_partial ? "warn" : ""}"><b>Statistics from ${s.trade_count.toLocaleString()} retrieved records</b> (every analysed record${inv.payload?.bounded ? `; only ${inv.payload.records_returned.toLocaleString()} were sent to this browser` : ""})${win.from ? `, observed ${tm.coverage && tm.is_partial ? "between" : "covering"} <span class="mono">${esc(fmtTsPlain(win.from))}</span> → <span class="mono">${esc(fmtTsPlain(win.to))}</span> (${esc(fmtDuration(win.duration_ms))})` : ""}. ${tm.coverage ? `${(tm.coverage.fraction * 100).toFixed(tm.coverage.fraction > 0 && tm.coverage.fraction < 0.1 ? 2 : 1)}% of the requested period is covered.` : ""} ${tm.is_partial ? "These figures describe only the covered parts, not the whole requested period." : ""}</div>
+  <div class="note ${tm.is_partial ? "warn" : ""}"><b>Statistics from ${s.trade_count.toLocaleString()} retrieved records</b> (every analysed record${inv.payload?.bounded ? `; only ${inv.payload.records_returned.toLocaleString()} were sent to this browser` : ""})${win.from ? `, observed ${tm.coverage && tm.is_partial ? "between" : "covering"} <span class="mono">${esc(fmtTsPlain(win.from))}</span> → <span class="mono">${esc(fmtTsPlain(win.to))}</span> (${esc(fmtDuration(win.duration_ms))})` : ""}. ${tm.coverage ? `${formatCoveragePercent(tm.coverage.fraction, tm.coverage.fully_covered)} of the requested period is covered${tm.coverage.fully_covered ? "" : ` (partial: ${tm.coverage.gap_count} uncovered gap${tm.coverage.gap_count === 1 ? "" : "s"}${tm.coverage.gap_count ? "" : ", retrieval not completed"})`}.` : ""} ${tm.is_partial ? "These figures describe only the covered parts, not the whole requested period." : ""}</div>
   <div class="grid g4" style="margin-bottom:12px">
     ${stat("Buy transactions", s.buy_count.toLocaleString(), "calc", basis)}
     ${stat("Sell transactions", s.sell_count.toLocaleString(), "calc", basis)}
@@ -562,6 +563,8 @@ function reportText(inv) {
     `Trade coverage: ${tm.coverage_text}`,
     tm.retrieval ? `Trade retrieval: ${tm.retrieval.calls} API calls, slices ${tm.retrieval.slices.total} (${tm.retrieval.slices.completed} complete, ${tm.retrieval.slices.partial} partial, ${tm.retrieval.slices.failed} failed, ${tm.retrieval.slices.not_started} not started), stopped: ${tm.retrieval.stop_reason}` : null,
     inv.payload ? `Records: ${inv.payload.records_analysed} analysed, ${inv.payload.records_returned} returned to the browser${inv.payload.bounded ? ` (${inv.payload.bound_rule}); statistics use all analysed records` : ""}` : null,
+    tm.coverage ? `Coverage: ${formatCoveragePercent(tm.coverage.fraction, tm.coverage.fully_covered)} of the requested period; fully covered: ${tm.coverage.fully_covered ? "yes" : "no"}; uncovered gaps: ${tm.coverage.gap_count}; status: ${tm.status}` : null,
+    inv.provider_calls ? `Provider calls (snapshot + trades + liquidity, retries included): ${inv.provider_calls.total} of ${inv.provider_calls.max_calls}; by kind ${JSON.stringify(inv.provider_calls.by_kind)}` : null,
     `Liquidity coverage: ${sum.text}`,
     `Generated: ${inv.generated_at}`, "");
   L.push("LIQUIDITY POOL STATUS");

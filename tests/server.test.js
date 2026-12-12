@@ -92,6 +92,7 @@ test("server: a provider 429 with Retry-After is waited out and the investigatio
     assert.equal(body.trades_meta.status, "complete");
     assert.ok(body.trades_meta.retrieval.retries >= 1);
     assert.ok(body.trades_meta.retrieval.rate_limited >= 1);
+    assert.equal(body.provider_calls.rate_limited, body.trades_meta.retrieval.rate_limited, "investigation-level and engine-level 429 counts agree");
     assert.equal(body.stats.trade_count, 500);
   });
 });
@@ -152,14 +153,17 @@ test("server: errors are safe to show: validation messages are kept, upstream me
 });
 
 test("server: a partial investigation is labelled partial end to end", async () => {
-  await withApp({ rows: genRows(6000, FROM, TO), env: { INVESTIGATE_MAX_CALLS: "6" } }, async app => {
+  await withApp({ rows: genRows(6000, FROM, TO), env: { INVESTIGATE_MAX_CALLS: "9" } }, async app => {
     const body = await (await fetch(app.base + query())).json();
     assert.equal(body.trades_meta.status, "partial_cap");
     assert.equal(body.trades_meta.stop_reason, "call_budget");
+    // The 9-call budget is the TOTAL: 3 snapshot calls + 6 trade calls (no LP pool is eligible in this fixture).
+    assert.equal(body.provider_calls.total, 9);
+    assert.equal(body.provider_calls.by_kind.snapshot, 3);
     assert.equal(body.trades_meta.retrieval.calls, 6);
     assert.equal(body.trades_meta.coverage.fully_covered, false);
     assert.ok(body.trades_meta.coverage.gap_count >= 1);
-    assert.match(body.trades_meta.coverage_text, /API-call budget of 6 calls/);
+    assert.match(body.trades_meta.coverage_text, /API-call budget of 9 calls/);
     assert.ok(body.findings.some(f => f.code === "TRADE_COVERAGE_PARTIAL"));
   });
 });

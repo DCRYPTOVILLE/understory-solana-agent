@@ -15,6 +15,8 @@ Track: **Analytics, Data & Media** — CoinGecko × Superteam Long Tail Hackatho
 
 *Screenshots were captured from a live query of Wrapped SOL, used only as an example input. They are not an exit event.*
 
+*The sell-flow, liquidity and report screenshots (03 to 05) were taken with the call budget deliberately limited to 20 calls (`INVESTIGATE_MAX_CALLS=20`) on a very dense token and a 24-hour window. They show an intentionally constrained, unusually partial retrieval (under 0.1% of the period covered, 5 uncovered gaps, budget reached) to demonstrate the partial-coverage disclosures. A typical investigation of a quieter token or a shorter window with the default budget covers far more. Screenshot 01 is the empty dashboard.*
+
 ## The problem
 
 When a token's liquidity and price deteriorate, the usual tools show a falling chart. They do not show what happened underneath: were liquidity providers withdrawing, were there more sells, how many distinct addresses were selling, and did these happen in the same window? Understory answers those questions from records, and states plainly what it could not see.
@@ -50,15 +52,30 @@ Open http://localhost:3000. Health check: http://localhost:3000/api/health.
 | `OPENAI_MAX_TOKENS` | Optional. Default 1200. Raise it for reasoning models. |
 | `PORT` | Optional. Default 3000. Hosting platforms set this; the server listens on it on all interfaces. |
 | `INVESTIGATE_BUDGET_MS` | Optional. Default 40000. Trade retrieval stops after this long and the dataset is marked partial, so a response lands before typical proxy timeouts. |
-| `INVESTIGATE_MAX_CALLS` | Optional. Default 300. Maximum CoinGecko calls (retries included) per investigation. About 1 credit per call. |
+| `INVESTIGATE_MAX_CALLS` | Optional. Default 300. **Per-investigation total** of CoinGecko calls that were actually sent, across token snapshot, trades and liquidity events, retries included (about 1 credit per call). A call that is cancelled while it waits in the request gate is not sent and is not counted. The total is returned as `provider_calls`. Very small values are allowed; see *Small call budgets* below. |
+| `INVESTIGATE_HARD_TIMEOUT_MS` | Optional. Default `INVESTIGATE_BUDGET_MS` + 15000 (clamped 1000 to 180000). At this point the investigation is cancelled: in-flight provider requests and retry waits are aborted, no new request starts, and the concurrency slot is released only after the work has stopped. Partial results are returned with a limitation line, or HTTP 504 if the token snapshot did not finish. `INVESTIGATE_ABORT_GRACE_MS` (default 3000) is how long the server waits for cancelled work to settle before answering 504. |
+| `CG_MIN_CALL_GAP_MS` | Optional. Default 150 (about 400 requests per minute). **Process-wide** minimum gap between CoinGecko request starts, shared by every investigation and every endpoint (snapshot, trades, liquidity events, retries). The documented limit for this plan is 500 requests per minute. A 429 pauses the gate for the Retry-After time (at most 30 s). |
+| `CG_CLOCK_SKEW_MS` | Optional. Default 5000. A requested end later than now minus this allowance is moved back to it, because CoinGecko rejects a future `to`. Historical windows are unchanged. When the end was moved, the response (`period`) carries `end_moved_back_for_clock_skew_ms` (the actual adjustment: the requested end minus the end used) and `clock_skew_allowance_ms` (this setting). **The web interface does not display this adjustment separately.** It shows the end that was actually used as the requested period end, and the same fields are in the downloaded JSON and the AI evidence packet. |
 | `INVESTIGATE_MAX_RECORDS` | Optional. Default 60000. Retrieval stops starting new calls once this many unique trades are held. |
 | `INVESTIGATE_CONCURRENCY` | Optional. Default 5, maximum 5. Parallel time slices. |
 | `INVESTIGATE_BROWSER_TRADES` | Optional. Default 3000. Trade records sent to the browser; statistics always use every analysed record. |
 | `INVESTIGATE_MAX_CONCURRENT` | Optional. Default 2. Investigations running at once before new ones get HTTP 503. |
-| `RATE_LIMIT_INVESTIGATE_PER_MIN`, `RATE_LIMIT_ASK_PER_MIN`, `RATE_LIMIT_TOKEN_PER_MIN` | Optional. Per-client limits (defaults 6, 6, 20). Behind a proxy set `TRUST_PROXY=1` (Render is detected automatically). |
+| `RATE_LIMIT_INVESTIGATE_PER_MIN`, `RATE_LIMIT_ASK_PER_MIN`, `RATE_LIMIT_TOKEN_PER_MIN` | Optional. Per-client limits (defaults 6, 6, 20). See **Client identification** below. |
+| `TRUSTED_PROXY_HOPS` | Optional. Default 0: the socket address is used and `X-Forwarded-For` is ignored. Set N only after verifying that exactly N trusted proxies append to `X-Forwarded-For` in front of this process. The client is then the Nth entry from the right. |
+| `CLIENT_IP_HEADER` | Optional. Name of a single-value header written by a trusted edge. Use only if the app cannot be reached except through that edge. |
+| `CLIENT_IP_DIAGNOSTICS` | Optional. `1` logs the socket address and `X-Forwarded-For` of the first 20 requests, to verify the hop count. |
 | `MEMORY_SOFT_LIMIT_MB` | Optional. Default 400. New investigations are refused above this resident memory. |
 
 Keys are read only by the Node server. The browser never receives them, and the JSON export and copied report contain no credentials.
+
+
+### Budgets, request rate and client identification
+
+- **Per-investigation budget** (`INVESTIGATE_MAX_CALLS`): one total for every CoinGecko call an investigation sends (3 snapshot calls, trade pages, liquidity-event pages), retries included. A call is charged when it leaves the process, and concurrent callers cannot overshoot the total. The response reports it as `provider_calls` (`total`, `by_kind`, `retries`, `rate_limited`). Default budgets were not raised in V1.1.1 or V1.1.2, so a dense window has slightly fewer trade calls than before because the snapshot now counts.
+- **Process-wide gate** (`CG_MIN_CALL_GAP_MS`): one request-start gate inside the single function that calls CoinGecko, so concurrent investigations and `/api/token` share one rate (about 400 per minute at the default, below the documented 500). It limits the rate; it does not limit the total. Several investigations still each spend their own budget. Callers wait in a queue and leave one at a time, at least the gap apart. After an HTTP 429 the whole queue is delayed for the Retry-After time (at most 30 s) and then drains at the same spacing, so there is no burst when the pause ends.
+- **Small call budgets:** trades and liquidity events run together and draw on the same ceiling. After the 3 snapshot calls, each is protected about half of the remaining calls while the other is still running (liquidity events are held back at most their need of 6 pages per pool). The trade share is handed back when trade retrieval ends, and the liquidity share is released pool by pool as queries finish, so unused calls flow to the other side. Trade retrieval waits for a held-back share instead of stopping. Examples: with `INVESTIGATE_MAX_CALLS=30` and 8 eligible pools, a dense window sends 3 snapshot, 8 liquidity (one page per pool) and 19 trade calls. With 9, only some pools get a liquidity query; the rest are labelled "not queried (application limit)", which is not evidence of absence. With 4, only 1 call remains after the snapshot and whichever side asks first uses it. Values below 3 cannot complete the token snapshot. Budgets this small always produce a partial retrieval.
+- **Cancellation:** the hard timeout aborts every in-flight request, retry wait and gate wait of that investigation. No provider call starts after cancellation. If the work still has not settled after `INVESTIGATE_ABORT_GRACE_MS`, the client receives HTTP 504 and the concurrency slot stays taken until the work really stops.
+- **Client identification:** the leftmost `X-Forwarded-For` entry is written by the client and is never used. Render's documentation does not state the header order or the number of proxies in front of a web service, so none is assumed. **On Render, until `TRUSTED_PROXY_HOPS` is verified, every client shares one rate-limit bucket (the proxy's address) and a log warning says so. Keep such a deployment restricted** (for example a private demo link or an access gate). To verify: deploy with `CLIENT_IP_DIAGNOSTICS=1`, send a request with a known forged `X-Forwarded-For: 1.2.3.4` from a known address, read the logged header, and count how many entries the platform appended after your forged one. `TRUST_PROXY` from earlier versions is ignored.
 
 ## How CoinGecko API is used
 
@@ -92,7 +109,7 @@ It has no wallet connection, program or payment features.
 - **Liquidity events** are available through this integration only for **PumpSwap** and **Meteora DAMM v2** pools, from May 2026 onwards. Pools on other DEXs are shown as unsupported. That is a coverage gap, not evidence that no liquidity was withdrawn.
 - Per-pool LP status is one of: unsupported DEX, not queried (application limit), not queried (pool does not contain the mint), query failed, queried with no events, queried with events, queried but incomplete. A supported DEX does not mean the pool was queried.
 - Pool discovery reads only the first page of pools returned by the provider. At most 8 supported pools are queried (highest reported liquidity first), up to 300 events each.
-- **Trades:** a request spans at most 30 days. Retrieval uses cursor pagination in **adaptive parallel time slices** (at most 5 at once) inside a budget of API calls, records and time. If every slice finishes, the dataset is **complete**. If a budget is reached or a slice fails, it is marked **partial** and every view states the measured coverage (percentage of the requested period, uncovered gaps, observed start and end, slices complete/partial/failed, why retrieval stopped). Statistics, seller shares and findings use every analysed record; only a bounded subset (the largest sellers' transactions, the largest trades and the newest trades) is sent to the browser, and the timeline says so. Example from a live run: *10,920 trade records retrieved before the API-call budget of 40 calls was reached. 86.0% of the requested 3.0 hours period is covered.* Narrowing the period may improve coverage but does not guarantee complete retrieval.
+- **Trades:** a request spans at most 30 days. Retrieval uses cursor pagination in **adaptive parallel time slices** (at most 5 at once) inside a budget of API calls, records and time. If every slice finishes, the dataset is **complete**. If a budget is reached or a slice fails, it is marked **partial** and every view states the measured coverage (percentage of the requested period, uncovered gaps, observed start and end, slices complete/partial/failed, why retrieval stopped). Statistics, seller shares and findings use every analysed record; only a bounded subset (the largest sellers' transactions, the largest trades and the newest trades) is sent to the browser, and the timeline says so. A run is reported as 100% only when it is complete; otherwise the figure is capped at 99.9% and the gap count is kept. Record accounting separates provider duplicates, our own slice-boundary re-fetches, malformed records and out-of-window records. Example from a live run: *10,920 trade records retrieved before the API-call budget of 40 calls was reached. 86.0% of the requested 3.0 hours period is covered.* Narrowing the period may improve coverage but does not guarantee complete retrieval.
 - **USD values:** missing valuations are counted and never treated as zero. Totals are marked partial or unavailable when needed. A liquidity event's USD value is the combined value of both pool assets.
 - **Anomalous trades:** requested with `include_anomalous=false` (the documented default). The provider does not report how many it withheld, so that count is shown as unknown. Any flagged record returned anyway is excluded and counted separately.
 - Sender addresses are transaction signers, not verified owners. Timing proximity is not causation.
@@ -101,10 +118,18 @@ It has no wallet connection, program or payment features.
 ## Testing
 
 ```powershell
-npm test                                                   # 35 automated tests (node:test), no network or keys needed
+npm test                                                   # 148 automated tests (node:test), no network or keys needed
 node --env-file=.env scripts/live-check.mjs <mint> 24      # live CoinGecko check: mapped fields vs raw API response
+node --env-file=.env scripts/live-check.mjs 8eV23vBiARH2QEWmC2F1EQPV8An69FQCXQXBUdBu8fA1 --from=2026-12-09T02:45 --to=2026-12-09T03:00 --server-budget=20 --max-total-calls=25
 node scripts/browser-check.mjs                             # headless Edge/Chrome end-to-end + mobile layout check (server must be running)
 ```
+
+`live-check.mjs` accounts for every CoinGecko call involved, in two separate parts. **Server calls** are the investigation's own calls (token snapshot, trades, liquidity events, retries), reported by the server as `provider_calls` and limited by the server's `INVESTIGATE_MAX_CALLS`. **Direct comparison calls** are the script's own requests (two `/key` credit reads, one trades comparison page, and one liquidity-events page per queried pool). They bypass the server's gate and budget, so the script counts them itself. The script prints the complete `provider_calls` object, a breakdown of server calls, direct calls and the combined total, and checks that the server total is within its budget, that the per-kind counts sum to the total, and that the trade engine's call count agrees with the trade calls reported. Two options control the limits:
+
+- `--server-budget=N`: the `INVESTIGATE_MAX_CALLS` value the server was started with. The script checks what the server reports against it and refuses to start if the overall ceiling cannot cover `N` plus the script's minimum 3 direct calls.
+- `--max-total-calls=N`: the overall ceiling for server calls plus direct calls together (default 40). The script never starts a direct call that would exceed it, lists any skipped comparison as a failure, and fails clearly if the combined total is over it.
+
+The credit-balance change is printed only as secondary corroboration. It is not proof of a call count, because the counter can lag and also counts any other use of the key. The server must be running on `http://localhost:3000`.
 
 The tests use fixtures shaped like the documented CoinGecko responses. They never replace live integration. `live-check.mjs` and `browser-check.mjs` use the real API and a real browser. `browser-check.mjs` also rewrites the screenshots in `docs/screenshots/`.
 
@@ -113,12 +138,15 @@ The tests use fixtures shaped like the documented CoinGecko responses. They neve
 ```
 server.js               HTTP server, CoinGecko client, /api/token, /api/investigate, /api/ask, static files
 lib/investigate.js      Pool/LP/trade retrieval, normalisation, statistics, payload bounding, findings, AI evidence packet
-lib/retrieval.js        Budgeted time-sliced trade retrieval engine (retry, Retry-After, coverage accounting)
+lib/retrieval.js        Budgeted time-sliced trade retrieval engine (retry, Retry-After, coverage accounting, cursor-progress checks)
+lib/callbudget.js      Per-investigation total call budget and cancellation signal
+lib/supervise.js       Hard timeout, cancellation and slot release for one investigation
+lib/gate.js            Process-wide CoinGecko request-start gate
+lib/clientip.js       Client identification for rate limiting
 public/core.js          Pure helpers shared by server, browser and tests (timeline merge, USD sums, coverage text)
 public/index.html|app.js|styles.css   Frontend (no framework, no build step)
 tests/                  Automated tests and fixtures
 scripts/                Live and browser verification scripts
-backup/index.original.html            Copy of the original frontend before the rebuild
 ```
 
 ## Existing-project disclosure (hackathon eligibility)
@@ -139,6 +167,7 @@ The **qualifying new, clearly separate feature** is **Exit Forensics**, built on
 
 - **AI model:** the AI explanation is optional and the investigation never depends on it. The model in the current `.env` (`liquid/lfm-3-1.7b:free`) is a mandatory-reasoning 1.7B model. It either hits OpenRouter's upstream free-tier rate limit (HTTP 429) or spends the 1,200-token default on reasoning and returns no answer. `nvidia/nemotron-3.5-lightning:free` with `OPENAI_MAX_TOKENS=8000` produced coherent, hedged answers in testing, but free models can still be rate-limited. When the provider fails, the report page says the AI explanation is unavailable and that nothing else depends on it.
 - Not yet provided: a deployment URL, repository URL and demo video. These need to be created by the owner.
-- This folder is not a Git repository. Before publishing, run `git init`, confirm `.env` is not staged (it is in `.gitignore`), and decide whether to include `content/` (a separate clone of CoinGecko guides that has its own `.git`; it is not used by Understory).
+- This folder is a Git repository (`master`). `.env` is in `.gitignore` and must never be committed; `content/` (a separate clone of CoinGecko guides that is not used by Understory) and `backup/` are ignored too. Before publishing, confirm that `git status` shows no `.env` and decide whether to publish the screenshots in `docs/screenshots/`.
+- **No global or daily CoinGecko credit cap.** The application currently has no process-wide or daily limit on CoinGecko credits. The per-investigation call budget, the process-wide request-rate gate and the per-client rate limits only bound how fast and how much one investigation spends. They are not a substitute for a global daily cap, and a client who stays under them can still use up the monthly credit allowance over time. Keep any deployment restricted until such a cap exists.
 - Wallet relationship or funding analysis is not implemented. No coordination claims are made.
 - Liquidity events for unsupported DEXs are unavailable.

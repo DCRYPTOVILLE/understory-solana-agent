@@ -55,7 +55,7 @@ test("slice windows are inclusive, adjacent and never overlap; boundary-second r
     for (let i = 0; i < kids.length - 1; i++) assert.equal(kids[i].from, kids[i + 1].to + 1, "adjacent, no shared second");
     for (const k of kids) assert.ok(k.from <= k.to);
     const p = r.slice_details.find(s => s.id === parent);
-    assert.equal(kids[0].to, kids[0].to);                      // newest child ends where the unretrieved part of the parent ends
+    assert.equal(kids[0].to, p.oldest_sec);                    // newest child ends where the parent's retrieved part stops
     assert.equal(kids.at(-1).from, p.from);                    // oldest child ends at the parent's own lower bound
   }
   // records stamped exactly on the window edges are present

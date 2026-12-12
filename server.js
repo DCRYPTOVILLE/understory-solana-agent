@@ -2,8 +2,11 @@ import http from "node:http";
 import { gzipSync } from "node:zlib";
 import { readFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
-import { runInvestigation, parseRange, buildAiContext, LIMITS } from "./lib/investigate.js";
-import { callWithRetry } from "./lib/retrieval.js";
+import { runInvestigation, parseRange, buildAiContext, LIMITS, CLOCK_SKEW_MS } from "./lib/investigate.js";
+import { createCallBudget } from "./lib/callbudget.js";
+import { createRequestGate } from "./lib/gate.js";
+import { superviseWork } from "./lib/supervise.js";
+import { resolveClientIp } from "./lib/clientip.js";
 
 // Hosts inject environment variables directly. Locally, load .env if it exists (never overrides real env vars).
 if (typeof process.loadEnvFile === "function") {
@@ -34,8 +37,20 @@ const TRADE_LIMITS = {
   maxRecords: envInt("INVESTIGATE_MAX_RECORDS", LIMITS.maxRecords, 300, 250000),
   concurrency: envInt("INVESTIGATE_CONCURRENCY", LIMITS.concurrency, 1, 5),
   browserMaxTrades: envInt("INVESTIGATE_BROWSER_TRADES", LIMITS.browserMaxTrades, 100, 20000),
-  minCallGapMs: envInt("CG_MIN_CALL_GAP_MS", 150, 0, 5000)
+  // The process-wide gate (CG_GATE, applied inside cg()) spaces every CoinGecko request. The engine's own gate is off
+  // so requests are not delayed twice.
+  minCallGapMs: 0
 };
+
+// Process-wide request-start gate shared by every investigation and every endpoint. 150 ms is about 400 requests per
+// minute, below the documented 500 per minute with margin. This limits the RATE; the per-investigation budget
+// (INVESTIGATE_MAX_CALLS) limits the TOTAL calls of one investigation.
+const CG_GATE = createRequestGate({ minGapMs: envInt("CG_MIN_CALL_GAP_MS", 150, 0, 5000) });
+const CG_CLOCK_SKEW_MS = envInt("CG_CLOCK_SKEW_MS", CLOCK_SKEW_MS, 0, 60000);
+// Hard stop for one investigation. Cancellation is propagated to every provider request and retry wait.
+const HARD_TIMEOUT_MS = envInt("INVESTIGATE_HARD_TIMEOUT_MS", INVESTIGATE_BUDGET_MS + 15000, 1000, 180000);
+const ABORT_GRACE_MS = envInt("INVESTIGATE_ABORT_GRACE_MS", 3000, 0, 30000);
+const CG_RETRY = { maxRetries: 2, baseMs: 400 };
 
 // Abuse and memory protection. All limits are per process and in memory.
 const MAX_CONCURRENT_INVESTIGATIONS = envInt("INVESTIGATE_MAX_CONCURRENT", 2, 1, 10);
@@ -45,10 +60,16 @@ const RATE_LIMITS = {
   ask: envInt("RATE_LIMIT_ASK_PER_MIN", 6, 1, 600),
   token: envInt("RATE_LIMIT_TOKEN_PER_MIN", 20, 1, 600)
 };
-// Behind a reverse proxy (Render sets RENDER) the client address is the first X-Forwarded-For entry.
-const TRUST_PROXY = process.env.TRUST_PROXY
-  ? /^(1|true|yes)$/i.test(process.env.TRUST_PROXY)
-  : Boolean(process.env.RENDER);
+// Client identification for rate limiting (lib/clientip.js). The leftmost X-Forwarded-For entry is client-controlled and
+// is never used. By default forwarding headers are ignored. Set TRUSTED_PROXY_HOPS only after verifying how many
+// proxies append to X-Forwarded-For in front of this process (CLIENT_IP_DIAGNOSTICS=1 logs what arrives).
+const TRUSTED_PROXY_HOPS = envInt("TRUSTED_PROXY_HOPS", 0, 0, 10);
+const CLIENT_IP_HEADER = (process.env.CLIENT_IP_HEADER || "").trim().toLowerCase() || null;
+let diagnosticsLeft = /^(1|true|yes)$/i.test(process.env.CLIENT_IP_DIAGNOSTICS || "") ? 20 : 0;
+if (process.env.TRUST_PROXY) console.warn("TRUST_PROXY is no longer used. Set TRUSTED_PROXY_HOPS (see README).");
+if (process.env.RENDER && TRUSTED_PROXY_HOPS === 0 && !CLIENT_IP_HEADER) {
+  console.warn("Client IP is not verified for this deployment: every client shares one rate-limit bucket (the proxy's address). Keep the deployment restricted until TRUSTED_PROXY_HOPS is verified (see README).");
+}
 let activeInvestigations = 0;
 const rateBuckets = new Map();
 
@@ -64,11 +85,16 @@ function redact(text) {
 }
 
 function clientIp(req) {
-  if (TRUST_PROXY) {
-    const forwarded = String(req.headers["x-forwarded-for"] || "").split(",")[0].trim();
-    if (forwarded) return forwarded;
+  if (diagnosticsLeft > 0) {
+    diagnosticsLeft--;
+    console.log("client-ip diagnostics:", JSON.stringify({ remote: req.socket?.remoteAddress, xff: req.headers["x-forwarded-for"] ?? null }));
   }
-  return req.socket?.remoteAddress || "unknown";
+  return resolveClientIp({
+    remoteAddress: req.socket?.remoteAddress,
+    headers: req.headers,
+    trustedHops: TRUSTED_PROXY_HOPS,
+    clientIpHeader: CLIENT_IP_HEADER
+  }).key;
 }
 
 // Fixed one-minute window per client and route. Returns true (and responds) when the client is over its limit.
@@ -89,17 +115,6 @@ function rateLimited(req, res, name) {
   const retry = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
   json(res, 429, { error: `Too many ${name} requests from this client. Try again in ${retry} s.`, retry_after_seconds: retry }, { "retry-after": String(retry) });
   return true;
-}
-
-function withTimeout(promise, ms, message) {
-  let timer;
-  return Promise.race([
-    promise,
-    new Promise((_, reject) => {
-      timer = setTimeout(() => { const e = new Error(message); e.statusCode = 504; reject(e); }, ms);
-      timer.unref?.();
-    })
-  ]).finally(() => clearTimeout(timer));
 }
 
 const snapshots = new Map();
@@ -170,10 +185,15 @@ function parseRetryAfter(value) {
 }
 
 // One attempt against CoinGecko. Retry, backoff and budgets live in lib/retrieval.js (callWithRetry).
-async function cg(path, { signal } = {}) {
+async function cg(path, { signal, onSend } = {}) {
   if (!CG_KEY) {
     throw new Error("CoinGecko API key is missing from .env");
   }
+
+  // Every CoinGecko request in this process (snapshot, trades, liquidity, retries) starts here, so the gate covers all of them.
+  await CG_GATE.acquire(signal);
+  if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new DOMException("Aborted", "AbortError");
+  onSend?.();                                              // from here on the request really leaves the process: the call budget charges it now
 
   const timeout = AbortSignal.timeout(30000);
   let response;
@@ -213,6 +233,7 @@ async function cg(path, { signal } = {}) {
     );
     failure.httpStatus = response.status;
     failure.retryAfterMs = parseRetryAfter(response.headers.get("retry-after"));
+    if (response.status === 429) CG_GATE.pause(Math.min(30000, failure.retryAfterMs ?? 1000));
     throw failure;
   }
 
@@ -225,8 +246,8 @@ async function cg(path, { signal } = {}) {
   return data;
 }
 
-// Same call with bounded retry/backoff for 429, 5xx and network errors.
-const cgr = path => callWithRetry(cg, path, { maxRetries: 2, baseMs: 400 });
+
+cg.reportsSend = true;   // cg() reports its send point through onSend, after the gate wait
 
 function analyzePools(poolRows, searchedMint) {
   const poolResults = [];
@@ -434,7 +455,7 @@ function mapPool(row, searchedMint, symbols = new Map()) {
   };
 }
 
-async function tokenSnapshot(address) {
+async function tokenSnapshot(address, budget) {
   if (
     !address ||
     !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(address)
@@ -453,8 +474,14 @@ async function tokenSnapshot(address) {
   ];
 
   const results = await Promise.allSettled(
-    paths.map(path => cgr(path))
+    paths.map(path => budget.call(path, { kind: "snapshot" }))
   );
+
+  if (budget.signal?.aborted) {
+    const stopped = new Error("The investigation was stopped at its time limit before the token snapshot finished.");
+    stopped.statusCode = 504;
+    throw stopped;
+  }
 
   const gaps = {
     token_info:
@@ -873,7 +900,8 @@ const server = http.createServer(async (req, res) => {
     ) {
       if (rateLimited(req, res, "token")) return;
       const address = url.searchParams.get("address");
-      const snapshot = await tokenSnapshot(address);
+      const tokenBudget = createCallBudget({ cg, maxCalls: 12, retry: CG_RETRY });
+      const snapshot = await tokenSnapshot(address, tokenBudget);
       const snapshotId = storeSnapshot(snapshot);
 
       return json(res, 200, {
@@ -890,7 +918,9 @@ const server = http.createServer(async (req, res) => {
       const address = url.searchParams.get("address");
       const range = parseRange(
         url.searchParams.get("from"),
-        url.searchParams.get("to")
+        url.searchParams.get("to"),
+        Date.now(),
+        CG_CLOCK_SKEW_MS
       );
 
       if (process.memoryUsage().rss / 1048576 > MEMORY_SOFT_LIMIT_MB) {
@@ -903,25 +933,31 @@ const server = http.createServer(async (req, res) => {
 
       activeInvestigations++;
 
-      try {
-        const investigation = await withTimeout(
-          (async () => {
-            const snapshot = await tokenSnapshot(address);
-            return runInvestigation({ cg, snapshot, range, limits: TRADE_LIMITS });
-          })(),
-          INVESTIGATE_BUDGET_MS + 25000,
-          "The investigation took too long and was stopped. Try a shorter period."
-        );
-        // Only the compact evidence packet is kept for /api/ask; the bounded record set goes to the browser only.
-        const snapshotId = storeSnapshot(JSON.parse(redact(JSON.stringify(buildAiContext(investigation)))));
-
-        return json(res, 200, {
-          ...investigation,
-          snapshot_id: snapshotId
-        });
-      } finally {
-        activeInvestigations--;
+      // lib/supervise.js: one AbortController cancels every provider request and retry wait of this investigation. The
+      // concurrency slot is released only when the underlying work has actually settled, never merely because a timer fired.
+      const supervised = superviseWork({
+        hardTimeoutMs: HARD_TIMEOUT_MS,
+        graceMs: ABORT_GRACE_MS,
+        onSettled: () => { activeInvestigations--; },
+        run: async signal => {
+          const budget = createCallBudget({ cg, maxCalls: TRADE_LIMITS.maxCalls, signal, retry: CG_RETRY });
+          const snapshot = await tokenSnapshot(address, budget);
+          return runInvestigation({ cg, snapshot, range, limits: TRADE_LIMITS, budget, signal });
+        }
+      });
+      const investigation = await supervised.result;
+      if (supervised.state.hardStopped) {
+        investigation.limitations = [
+          ...(investigation.limitations || []),
+          `The investigation hit its hard time limit (${Math.round(HARD_TIMEOUT_MS / 1000)} s) and in-flight requests were cancelled. The results are partial.`
+        ];
       }
+      // Only the compact evidence packet is kept for /api/ask; the bounded record set goes to the browser only.
+      const snapshotId = storeSnapshot(JSON.parse(redact(JSON.stringify(buildAiContext(investigation)))));
+      return json(res, 200, {
+        ...investigation,
+        snapshot_id: snapshotId
+      });
     }
 
     if (

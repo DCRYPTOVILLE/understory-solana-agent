@@ -101,7 +101,7 @@ test("a failed pool lookup is reported as discovery failure, not as 'no pools'",
 test("the AI evidence packet stays small however many trades were retrieved", async () => {
   const rows = Array.from({ length: 3000 }, (_, i) => tradeRow({ n: i + 1, at: RANGE.to - i * 100 }));
   const pages = []; for (let i = 0; i < rows.length; i += 300) pages.push(rows.slice(i, i + 300));
-  const r = await inv({ trades: pages, lp: { PoolA: [[]] } }, snapshot());
+  const r = await inv({ trades: pages, lp: { PoolA: [[]] } }, snapshot(), { splitAfterPages: 1000 });   // fixture ignores time windows: keep one cursor chain
   const full = JSON.stringify(r).length, packet = JSON.stringify(buildAiContext(r)).length;
   assert.ok(full > 1_000_000, "full investigation is large");
   assert.ok(packet < 40_000, `packet is ${packet} bytes`);

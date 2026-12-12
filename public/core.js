@@ -135,6 +135,25 @@ export function coverageOfWindow(intervals, fromMs, toMs) {
   return covered >= b - a + 1 ? "full" : covered > 0 ? "partial" : "none";
 }
 
+/**
+ * Coverage percentage for display. A partial dataset is never rounded up to 100%: 99.96% shows as 99.9%,
+ * and "100%" appears only when the dataset is fully covered.
+ */
+export function formatCoveragePercent(fraction, fullyCovered) {
+  if (fullyCovered === true) return "100%";
+  if (!(fraction > 0)) return "0%";
+  const p = Math.min(fraction, 0.9999) * 100;
+  if (p < 0.1) return "<0.1%";
+  return `${(Math.floor(p * 10) / 10).toFixed(1)}%`;
+}
+
+/** Numeric form of the same rule (for machine-readable packets): never 100 unless fully covered. */
+export function coveragePercentNumber(fraction, fullyCovered) {
+  if (fullyCovered === true) return 100;
+  if (!(fraction > 0)) return 0;
+  return Math.min(99.99, Math.floor(Math.min(fraction, 1) * 10000) / 100);
+}
+
 /** Human-readable statement of what the trade dataset actually covers. */
 export function describeTradeCoverage(meta) {
   if (!meta) return "Trade coverage unknown.";
@@ -148,13 +167,15 @@ export function describeTradeCoverage(meta) {
   // Slice-based retrieval reports measured coverage instead of a single observed interval.
   if (meta.coverage) {
     const c = meta.coverage;
-    const pct = `${(c.fraction * 100).toFixed(c.fraction > 0 && c.fraction < 0.1 ? 2 : 1)}%`;
+    const pct = formatCoveragePercent(c.fraction, c.fully_covered);
     const coveredDur = fmtDuration(c.covered_seconds * 1000);
-    const gaps = c.gap_count ? `${c.gap_count} uncovered gap${c.gap_count === 1 ? "" : "s"}` : "no uncovered gaps";
+    const gaps = c.gap_count ? `${c.gap_count} uncovered gap${c.gap_count === 1 ? "" : "s"}` : "retrieval not completed";
     const tail = `${pct} of the requested ${reqDur} period is covered (${coveredDur}), with ${gaps}. ` +
       (obs?.earliest ? `Observed records span ${span}. ` : "") + "Statistics describe only the covered parts.";
     const r = meta.retrieval || {};
-    switch (meta.status) {
+    // Defensive: never print the "complete" wording unless the coverage record itself says fully covered.
+    const status = meta.status === "complete" && !c.fully_covered ? "partial_error" : meta.status;
+    switch (status) {
       case "complete":
         return `${n} trade records retrieved; the full requested ${reqDur} period is covered${r.calls ? ` (${r.calls} API call${r.calls === 1 ? "" : "s"})` : ""}.`;
       case "empty":
@@ -164,7 +185,9 @@ export function describeTradeCoverage(meta) {
       case "partial_time":
         return `${n} trade records retrieved before the time budget${r.budget?.time_ms ? ` of ${Math.round(r.budget.time_ms / 1000)} s` : ""} was reached. ${tail}`;
       case "partial_error":
-        return `${n} trade records retrieved before an API error stopped retrieval of ${meta.retrieval?.slices?.failed || "part"} of the period${meta.error?.message ? ` (${meta.error.message})` : ""}. ${tail}`;
+        return meta.stop_reason === "provider_bounds_violation"
+          ? `${n} trade records retrieved, but the provider returned records outside the requested bounds, so coverage is not claimed for those parts. ${tail}`
+          : `${n} trade records retrieved before an API error stopped retrieval of ${meta.retrieval?.slices?.failed || 0} time slice(s)${meta.error?.message ? ` (${meta.error.message})` : ""}. ${tail}`;
       case "partial_cap":
         return meta.stop_reason === "call_budget"
           ? `${n} trade records retrieved before the API-call budget${r.budget?.calls ? ` of ${r.budget.calls} calls` : ""} was reached. ${tail}`
