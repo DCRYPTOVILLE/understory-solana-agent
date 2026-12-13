@@ -327,7 +327,7 @@ function viewToken() {
   const sum = lpSummary(inv);
   return `
   <div class="page-head"><div><div class="eyebrow">Token investigation</div>
-    <h1 style="font-size:30px;display:flex;gap:12px;align-items:center">${t.image_url ? `<img src="${esc(t.image_url)}" alt="" width="34" height="34" style="border-radius:50%" referrerpolicy="no-referrer" onerror="this.remove()">` : ""}${t.name ? esc(t.name) : "Name unavailable"} <span class="muted" style="font-weight:500">${t.symbol ? esc(t.symbol) : ""}</span></h1></div>
+    <h1 style="font-size:30px;display:flex;gap:12px;align-items:center">${t.image_url ? `<img src="${esc(t.image_url)}" alt="" width="34" height="34" style="border-radius:50%" referrerpolicy="no-referrer" data-hide-on-error>` : ""}${t.name ? esc(t.name) : "Name unavailable"} <span class="muted" style="font-weight:500">${t.symbol ? esc(t.symbol) : ""}</span></h1></div>
     <button class="btn ghost" id="rerun">Re-run investigation</button></div>
   ${periodBanner(inv)}
   ${gapNotes.length ? `<div class="note warn"><b>Some provider requests failed:</b><ul class="plain">${gapNotes.map(n => `<li>${esc(n)}</li>`).join("")}</ul></div>` : ""}
@@ -771,6 +771,8 @@ $("#nav").addEventListener("click", e => { if (e.target.closest("a")) { $("#nav"
 window.addEventListener("hashchange", () => { render(); window.scrollTo(0, 0); $("#main").focus({ preventScroll: true }); });
 
 // Test hook (read-only access for the browser check script).
+// A token logo that fails to load is removed. (A delegated listener replaces the former inline onerror attribute, which the Content-Security-Policy blocks. Image error events do not bubble, hence capture.)
+document.addEventListener("error", e => { const t = e.target; if (t instanceof HTMLImageElement && t.hasAttribute("data-hide-on-error")) t.remove(); }, true);
 window.__understory = { state, exportPayload, reportText };
 
 render();

@@ -7,6 +7,8 @@ import { createCallBudget } from "./lib/callbudget.js";
 import { createRequestGate } from "./lib/gate.js";
 import { superviseWork } from "./lib/supervise.js";
 import { resolveClientIp } from "./lib/clientip.js";
+import { createUsageCap, UsageCapError } from "./lib/usagecap.js";
+import { loadBasicAuth, securityHeaders, installProcessGuards } from "./lib/security.js";
 
 // Hosts inject environment variables directly. Locally, load .env if it exists (never overrides real env vars).
 if (typeof process.loadEnvFile === "function") {
@@ -51,6 +53,25 @@ const CG_CLOCK_SKEW_MS = envInt("CG_CLOCK_SKEW_MS", CLOCK_SKEW_MS, 0, 60000);
 const HARD_TIMEOUT_MS = envInt("INVESTIGATE_HARD_TIMEOUT_MS", INVESTIGATE_BUDGET_MS + 15000, 1000, 180000);
 const ABORT_GRACE_MS = envInt("INVESTIGATE_ABORT_GRACE_MS", 3000, 0, 30000);
 const CG_RETRY = { maxRetries: 2, baseMs: 400 };
+
+// ---- Usage protection (lib/usagecap.js). The daily counter is in memory: a restart resets it (see README, "Usage protection").
+// CG_DAILY_CALL_CAP: CoinGecko requests per UTC day for the whole process (0 disables). CG_MONTHLY_RESERVE_CALLS: stop admitting new
+// work when the account's remaining monthly credits (read from /key) would fall below this (0 disables the monthly check).
+const CG_DAILY_CALL_CAP = envInt("CG_DAILY_CALL_CAP", 5000, 0, 1_000_000_000);
+const CG_MONTHLY_RESERVE_CALLS = envInt("CG_MONTHLY_RESERVE_CALLS", 0, 0, 1_000_000_000);
+const USAGE = createUsageCap({
+  dailyCap: CG_DAILY_CALL_CAP,
+  monthlyReserve: CG_MONTHLY_RESERVE_CALLS,
+  keyRefreshMs: envInt("CG_KEY_REFRESH_SECONDS", 600, 5, 86400) * 1000,
+  keyMaxStaleMs: envInt("CG_KEY_MAX_STALE_SECONDS", 1800, 60, 86400) * 1000,
+  fetchKey: () => cg("/key"),                       // goes through cg(): gated, counted by the hard counter, never assumed free
+  log: message => console.log(message)
+});
+const TOKEN_LOOKUP_CALLS = 12;                      // ceiling of one /api/token request (3 requests plus retries)
+const MINT_PATTERN = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+const CSP_MODE = ["enforce", "report-only", "off"].includes(process.env.CSP_MODE) ? process.env.CSP_MODE : "enforce";
+let BASIC_AUTH = null;
+try { BASIC_AUTH = loadBasicAuth(process.env); } catch (error) { console.error("Configuration error:", error.message); process.exit(1); }
 
 // Abuse and memory protection. All limits are per process and in memory.
 const MAX_CONCURRENT_INVESTIGATIONS = envInt("INVESTIGATE_MAX_CONCURRENT", 2, 1, 10);
@@ -193,7 +214,9 @@ async function cg(path, { signal, onSend } = {}) {
   // Every CoinGecko request in this process (snapshot, trades, liquidity, retries) starts here, so the gate covers all of them.
   await CG_GATE.acquire(signal);
   if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new DOMException("Aborted", "AbortError");
+  USAGE.beforeSend();                                      // hard daily limit: refuses (and counts nothing) once the day's cap is reached
   onSend?.();                                              // from here on the request really leaves the process: the call budget charges it now
+  USAGE.recordSend();                                      // hard counter: this request is counted permanently, whatever happens to it next
 
   const timeout = AbortSignal.timeout(30000);
   let response;
@@ -458,7 +481,7 @@ function mapPool(row, searchedMint, symbols = new Map()) {
 async function tokenSnapshot(address, budget) {
   if (
     !address ||
-    !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(address)
+    !MINT_PATTERN.test(address)
   ) {
     const error = new Error("Enter a valid Solana mint address.");
     error.statusCode = 400;
@@ -865,8 +888,27 @@ async function readBody(req) {
   }
 }
 
+/** Reserve CoinGecko calls for one request, or answer 503 with Retry-After and return null. Never reserves for invalid input. */
+async function admitOrRefuse(res, address, units, label) {
+  if (!address || !MINT_PATTERN.test(address)) {
+    const error = new Error("Enter a valid Solana mint address.");
+    error.statusCode = 400;
+    throw error;
+  }
+  try {
+    return await USAGE.admit(units, { label });
+  } catch (error) {
+    if (!(error instanceof UsageCapError)) throw error;
+    console.warn(`usage: ${label} refused (${error.reason})`);
+    json(res, 503, { error: error.message, reason: error.reason, retry_after_seconds: error.retryAfterSeconds }, { "retry-after": String(error.retryAfterSeconds) });
+    return null;
+  }
+}
+
 const server = http.createServer(async (req, res) => {
   try {
+    for (const [name, value] of Object.entries(securityHeaders(req, { cspMode: CSP_MODE }))) res.setHeader(name, value);
+
     const url = new URL(
       req.url,
       `http://${req.headers.host || "localhost"}`
@@ -894,20 +936,33 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
+    // Optional HTTP Basic authentication for everything except the health check (platform health probes carry no credentials).
+    if (BASIC_AUTH && !BASIC_AUTH.verify(req.headers.authorization)) {
+      return json(res, 401, { error: "Authentication required." }, { "www-authenticate": BASIC_AUTH.challenge });
+    }
+
     if (
       req.method === "GET" &&
       url.pathname === "/api/token"
     ) {
       if (rateLimited(req, res, "token")) return;
       const address = url.searchParams.get("address");
-      const tokenBudget = createCallBudget({ cg, maxCalls: 12, retry: CG_RETRY });
-      const snapshot = await tokenSnapshot(address, tokenBudget);
-      const snapshotId = storeSnapshot(snapshot);
+      const reservation = await admitOrRefuse(res, address, TOKEN_LOOKUP_CALLS, "token lookup");
+      if (!reservation) return;
+      try {
+        const snapshot = await USAGE.within(reservation, () => {
+          const tokenBudget = createCallBudget({ cg, maxCalls: TOKEN_LOOKUP_CALLS, retry: CG_RETRY });
+          return tokenSnapshot(address, tokenBudget);
+        });
+        const snapshotId = storeSnapshot(snapshot);
 
-      return json(res, 200, {
-        ...snapshot,
-        snapshot_id: snapshotId
-      });
+        return json(res, 200, {
+          ...snapshot,
+          snapshot_id: snapshotId
+        });
+      } finally {
+        reservation.settle();                           // releases only the calls that were reserved but never sent
+      }
     }
 
     if (
@@ -931,20 +986,35 @@ const server = http.createServer(async (req, res) => {
         return json(res, 503, { error: "The server is busy with other investigations. Try again in a few seconds." }, { "retry-after": "5" });
       }
 
+      // The concurrency slot is taken BEFORE the asynchronous admission below, so concurrent requests cannot all pass the check above.
       activeInvestigations++;
+      let reservation = null;
+      try {
+        reservation = await admitOrRefuse(res, address, TRADE_LIMITS.maxCalls, "investigation");
+      } finally {
+        if (!reservation) activeInvestigations--;
+      }
+      if (!reservation) return;
 
       // lib/supervise.js: one AbortController cancels every provider request and retry wait of this investigation. The
-      // concurrency slot is released only when the underlying work has actually settled, never merely because a timer fired.
-      const supervised = superviseWork({
-        hardTimeoutMs: HARD_TIMEOUT_MS,
-        graceMs: ABORT_GRACE_MS,
-        onSettled: () => { activeInvestigations--; },
-        run: async signal => {
-          const budget = createCallBudget({ cg, maxCalls: TRADE_LIMITS.maxCalls, signal, retry: CG_RETRY });
-          const snapshot = await tokenSnapshot(address, budget);
-          return runInvestigation({ cg, snapshot, range, limits: TRADE_LIMITS, budget, signal });
-        }
-      });
+      // concurrency slot and the usage reservation are released only when the underlying work has actually settled, never
+      // merely because a timer fired or the client went away. Calls that were sent stay counted; only unsent reservation is released.
+      let supervised;
+      try {
+        supervised = USAGE.within(reservation, () => superviseWork({
+          hardTimeoutMs: HARD_TIMEOUT_MS,
+          graceMs: ABORT_GRACE_MS,
+          onSettled: () => { activeInvestigations--; reservation.settle(); },
+          run: async signal => {
+            const budget = createCallBudget({ cg, maxCalls: TRADE_LIMITS.maxCalls, signal, retry: CG_RETRY });
+            const snapshot = await tokenSnapshot(address, budget);
+            return runInvestigation({ cg, snapshot, range, limits: TRADE_LIMITS, budget, signal });
+          }
+        }));
+      } catch (error) {
+        activeInvestigations--; reservation.settle();
+        throw error;
+      }
       const investigation = await supervised.result;
       if (supervised.state.hardStopped) {
         investigation.limitations = [
@@ -1046,8 +1116,21 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+installProcessGuards({ log: console, redact, getServer: () => server });
+
 server.listen(PORT, () => {
   console.log(
     `Understory running at http://localhost:${PORT}`
   );
+  console.log(`Usage protection: daily cap ${CG_DAILY_CALL_CAP > 0 ? CG_DAILY_CALL_CAP + " CoinGecko calls per UTC day (in memory: a restart resets it)" : "DISABLED"}; monthly reserve check ${CG_MONTHLY_RESERVE_CALLS > 0 ? "on, reserve " + CG_MONTHLY_RESERVE_CALLS + " calls" : "off"}; basic authentication ${BASIC_AUTH ? "on" : "off"}; CSP ${CSP_MODE}.`);
+  if (CG_DAILY_CALL_CAP > 0 && TRADE_LIMITS.maxCalls > CG_DAILY_CALL_CAP) {
+    console.warn(`Configuration warning: INVESTIGATE_MAX_CALLS (${TRADE_LIMITS.maxCalls}) is above CG_DAILY_CALL_CAP (${CG_DAILY_CALL_CAP}); every investigation will be refused.`);
+  }
+  if (process.env.RENDER) {
+    const missing = [];
+    if (CG_DAILY_CALL_CAP === 0) missing.push("the daily cap is disabled");
+    if (CG_MONTHLY_RESERVE_CALLS === 0) missing.push("the monthly reserve check is off (the daily counter alone is lost on every restart)");
+    if (!BASIC_AUTH) missing.push("basic authentication is not configured");
+    if (missing.length) console.warn(`Deployment warning: ${missing.join("; ")}. See the README section "Usage protection" before exposing this service publicly.`);
+  }
 });
