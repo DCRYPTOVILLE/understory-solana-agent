@@ -1,8 +1,7 @@
 import http from "node:http";
 import { gzipSync } from "node:zlib";
 import { readFile } from "node:fs/promises";
-import { randomUUID } from "node:crypto";
-import { runInvestigation, parseRange, buildAiContext, LIMITS, CLOCK_SKEW_MS } from "./lib/investigate.js";
+import { runInvestigation, parseRange, LIMITS, CLOCK_SKEW_MS } from "./lib/investigate.js";
 import { createCallBudget } from "./lib/callbudget.js";
 import { createRequestGate } from "./lib/gate.js";
 import { superviseWork } from "./lib/supervise.js";
@@ -17,12 +16,6 @@ if (typeof process.loadEnvFile === "function") {
 
 const PORT = Number(process.env.PORT || 3000);
 const CG_KEY = process.env.COINGECKO_API_KEY;
-const AI_KEY = process.env.OPENAI_API_KEY;
-const AI_BASE = (
-  process.env.OPENAI_BASE_URL || "https://openrouter.ai/api/v1"
-).replace(/\/$/, "");
-const AI_MODEL =
-  process.env.OPENAI_MODEL || "liquid/lfm-3-1.7b:free";
 // Stop paging trades after this long so the response lands before typical 30-60 s proxy timeouts.
 const INVESTIGATE_BUDGET_MS = Math.max(5000, Number(process.env.INVESTIGATE_BUDGET_MS) || 40000);
 const envInt = (name, fallback, min, max) => {
@@ -78,7 +71,6 @@ const MAX_CONCURRENT_INVESTIGATIONS = envInt("INVESTIGATE_MAX_CONCURRENT", 2, 1,
 const MEMORY_SOFT_LIMIT_MB = envInt("MEMORY_SOFT_LIMIT_MB", 400, 1, 8192);
 const RATE_LIMITS = {
   investigate: envInt("RATE_LIMIT_INVESTIGATE_PER_MIN", 6, 1, 600),
-  ask: envInt("RATE_LIMIT_ASK_PER_MIN", 6, 1, 600),
   token: envInt("RATE_LIMIT_TOKEN_PER_MIN", 20, 1, 600)
 };
 // Client identification for rate limiting (lib/clientip.js). The leftmost X-Forwarded-For entry is client-controlled and
@@ -94,12 +86,11 @@ if (process.env.RENDER && TRUSTED_PROXY_HOPS === 0 && !CLIENT_IP_HEADER) {
 let activeInvestigations = 0;
 const rateBuckets = new Map();
 
-const AI_MAX_TOKENS = Math.max(256, Number(process.env.OPENAI_MAX_TOKENS) || 1200);
 const CG_BASE = (process.env.COINGECKO_BASE_URL || "https://pro-api.coingecko.com/api/v3").replace(/\/$/, "");
 
 function redact(text) {
   let out = String(text ?? "");
-  for (const secret of [CG_KEY, AI_KEY]) {
+  for (const secret of [CG_KEY]) {
     if (secret && secret.length >= 8) out = out.split(secret).join("[redacted]");
   }
   return out;
@@ -137,9 +128,6 @@ function rateLimited(req, res, name) {
   json(res, 429, { error: `Too many ${name} requests from this client. Try again in ${retry} s.`, retry_after_seconds: retry }, { "retry-after": String(retry) });
   return true;
 }
-
-const snapshots = new Map();
-const SNAPSHOT_TTL = 2 * 60 * 60 * 1000;
 
 function json(res, status, data, extraHeaders = {}) {
   // Every response passes through redact(): an upstream error message that echoes a credential must never reach a client.
@@ -618,276 +606,6 @@ async function tokenSnapshot(address, budget) {
   return snapshot;
 }
 
-function storeSnapshot(snapshot) {
-  const now = Date.now();
-
-  for (const [id, item] of snapshots.entries()) {
-    if (item.expiresAt <= now) {
-      snapshots.delete(id);
-    }
-  }
-
-  const snapshotId = randomUUID();
-
-  snapshots.set(snapshotId, {
-    snapshot,
-    expiresAt: now + SNAPSHOT_TTL
-  });
-
-  while (snapshots.size > 100) {
-    const oldest = snapshots.keys().next().value;
-    snapshots.delete(oldest);
-  }
-
-  return snapshotId;
-}
-
-function getSnapshot(snapshotId) {
-  if (!snapshotId) return null;
-
-  const item = snapshots.get(snapshotId);
-
-  if (!item) return null;
-
-  if (item.expiresAt <= Date.now()) {
-    snapshots.delete(snapshotId);
-    return null;
-  }
-
-  return item.snapshot;
-}
-
-async function askAgent(snapshot, question) {
-  if (!AI_KEY) {
-    throw new Error("AI API key is missing from .env");
-  }
-
-  const systemPrompt = (snapshot.kind === "investigation" ? `
-INVESTIGATION MODE:
-- The snapshot is an Understory exit investigation: liquidity events, swap trades, calculated stats, findings and limitations for a stated period.
-- Explain only what the records show. Separate observations (records), calculations (stats) and unknowns (limitations, unsupported pools).
-- Unsupported pools have UNAVAILABLE liquidity-event coverage. Never say they had no withdrawals.
-- Never claim wallets coordinate, and never call a wallet malicious or a token a rug pull based on selling patterns.
-- Temporal proximity of events is not causation.
-- No buy, sell or hold advice.
-- RETRIEVAL: trade_retrieval.records_analysed is the number of trades every statistic is computed from; records_returned_to_browser is only what the UI can display. If trade_retrieval.coverage.fully_covered is false, state the covered percentage and quote the listed gaps verbatim; never restate, shorten or recompute gap timestamps, and never describe the dataset as the whole requested period.
-- COVERAGE: trade_retrieval.coverage_text states exactly what the trade records cover. If trade_retrieval.is_partial is true, say so first, quote the observed interval, and describe every trade statistic as applying to the retrieved records only, never to the whole requested period.
-- LIQUIDITY: only pools with status queried_* were queried. queried_empty means a successful query returned no events in the period. query_failed, not_queried_* and unsupported_dex mean unknown, never "none".
-- Liquidity event USD values are the COMBINED value of both pool assets. Do not attribute them to the investigated token alone; use investigated_token_amount for that.
-- A USD total whose status is partial or unavailable must be described that way. Missing valuations are not zero.
-- Sender addresses are transaction signers, not verified owners. Do not infer coordination, intent or wrongdoing.
-- If findings or limitations conflict with your impression, follow the findings and limitations.
-- End with a short "What this data cannot show" list.
-` : "") + `
-You are Understory, a research companion for Solana token investigations.
-
-Answer the user's actual question using only the supplied token snapshot and its precomputed analysis.
-
-EVIDENCE RULES:
-- Never invent facts, metrics, sources, transactions or verification.
-- The snapshot contains CoinGecko-reported data, not independent onchain verification.
-- Clearly distinguish provider-reported facts, calculations, screening flags and unknowns.
-- Do not present a calculation as a provider-reported fact.
-- A screening flag is not proof of fraud, manipulation or wrongdoing.
-- If a field is null or absent, say it was not supplied.
-- A null entry in data_gaps means the API request succeeded. It does not mean every field in that response was supplied.
-- Do not infer missing values.
-- source_fields contains the original values returned by the provider. Do not claim they have been independently validated.
-
-TOKEN AND HOLDER RULES:
-- A holder count is a provider-reported holder count, not a verified count of people or wallets.
-- Do not call a token legitimate, safe, fraudulent or a scam based on this snapshot.
-- Different mint addresses identify different token mints.
-- Shared names or tickers do not prove two assets are identical.
-
-POOL AND TRADING RULES:
-- buys and sells are transaction counts, not unique trader counts.
-- unique_buyers_24h and unique_sellers_24h are separate provider-reported counts.
-- Never add buyers and sellers and call the result unique traders.
-- unique_traders_24h is null unless a genuine combined unique-trader metric is supplied.
-- Liquidity-to-volume ratio is calculated as reported pool reserve divided by reported 24-hour volume.
-- This ratio is not a risk score and has no universal warning threshold.
-- A high ratio alone does not prove incorrect data, manipulation, low liquidity or suspicious activity.
-- Do not speculate about why a value is unusually high.
-- When a value looks unusual, identify the exact provider-reported value and state that it has not been independently verified.
-- Do not silently discard or alter unusually large values.
-- Use the supplied DEX identifier only.
-- These are liquidity pools, not order books.
-- Do not claim a pool is a major, primary or main market unless evidence supports that description.
-- A pool address is a provider-supplied identifier, not proof of pool ownership or legitimacy.
-
-INVESTMENT RULES:
-- Do not provide buy, sell or hold recommendations.
-- Do not give price targets.
-- Do not describe price movement as upside, opportunity or a reason to trade.
-
-RESPONSE STYLE:
-- Answer the user's actual question directly.
-- Be specific and evidence-led.
-- Do not repeat the entire snapshot unnecessarily.
-- Keep the answer concise and under 350 words.
-- If information is missing, explain exactly what is missing.
-- Do not invent possible explanations to fill gaps.
-
-Use these sections when relevant:
-### Direct answer
-### What the data shows
-### Calculated findings
-### What deserves investigation
-### What is not verified
-### Bottom line
-`;
-
-  let response;
-
-  try {
-    response = await fetch(`${AI_BASE}/chat/completions`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        authorization: `Bearer ${AI_KEY}`
-      },
-      signal: AbortSignal.timeout(60000),
-
-      body: JSON.stringify({
-        model: AI_MODEL,
-        temperature: 0.1,
-        max_tokens: AI_MAX_TOKENS,
-        messages: [
-          {
-            role: "system",
-            content: systemPrompt
-          },
-          {
-            role: "user",
-            content:
-              `USER QUESTION:\n${question}\n\n` +
-              `TOKEN SNAPSHOT:\n${JSON.stringify(snapshot)}`
-          }
-        ]
-      })
-    });
-  } catch (error) {
-    if (
-      error?.name === "TimeoutError" ||
-      error?.name === "AbortError"
-    ) {
-      throw new Error(
-        "The AI provider took too long to respond. Please try again."
-      );
-    }
-
-    throw new Error(
-      `Could not reach the AI provider: ${error?.message || "Network error"}`
-    );
-  }
-
-  const responseText = await response.text();
-  let data;
-
-  try {
-    data = responseText ? JSON.parse(responseText) : {};
-  } catch {
-    throw new Error(
-      "The AI provider returned an unreadable response."
-    );
-  }
-
-  if (!response.ok) {
-    const providerRaw = data?.error?.metadata?.raw;
-    const providerMessage =
-      (typeof providerRaw === "string" && providerRaw
-        ? `${data?.error?.message || "Provider error"}: ${providerRaw.slice(0, 200)}`
-        : null) ||
-      data?.error?.message ||
-      data?.message ||
-      `Request failed with HTTP ${response.status}`;
-
-    throw new Error(`AI provider error: ${providerMessage}`);
-  }
-
-  const choice = data?.choices?.[0];
-  const message = choice?.message;
-
-  let answer = "";
-
-  if (typeof message?.content === "string") {
-    answer = message.content.trim();
-  } else if (Array.isArray(message?.content)) {
-    answer = message.content
-      .filter(
-        part =>
-          part &&
-          (part.type === "text" || part.type === "output_text")
-      )
-      .map(part => part.text || part.content || "")
-      .join("\n")
-      .trim();
-  }
-
-  if (!answer) {
-    const finishReason = choice?.finish_reason || "not supplied";
-    const usage = data?.usage || {};
-
-    console.error("AI provider returned no text:", {
-      model: data?.model || AI_MODEL,
-      finish_reason: finishReason,
-      completion_tokens:
-        usage?.completion_tokens ??
-        usage?.completionTokens ??
-        "not supplied",
-      message_fields: message ? Object.keys(message) : [],
-      response_id: data?.id || null
-    });
-
-    if (finishReason === "length") {
-      throw new Error(
-        "The AI model used its response limit before producing an answer. It is probably a reasoning model: raise OPENAI_MAX_TOKENS or choose a non-reasoning OPENAI_MODEL. The investigation itself is unaffected."
-      );
-    }
-
-    if (finishReason === "content_filter") {
-      throw new Error(
-        "The AI provider blocked this response. Try rephrasing the question."
-      );
-    }
-
-    throw new Error(
-      `The AI provider returned no final text (finish reason: ${finishReason}). Please try again.`
-    );
-  }
-
-  return {
-    answer,
-    finish_reason: choice?.finish_reason || null,
-    model: data?.model || AI_MODEL,
-    usage: data?.usage || null,
-    snapshot_retrieved_at: snapshot.retrieved_at
-  };
-}
-
-async function readBody(req) {
-  let body = "";
-
-  for await (const chunk of req) {
-    body += chunk;
-
-    if (body.length > 1_000_000) {
-      const error = new Error("Request body is too large.");
-      error.statusCode = 413;
-      throw error;
-    }
-  }
-
-  try {
-    return body ? JSON.parse(body) : {};
-  } catch {
-    const error = new Error("Request body must contain valid JSON.");
-    error.statusCode = 400;
-    throw error;
-  }
-}
-
 /** Reserve CoinGecko calls for one request, or answer 503 with Retry-After and return null. Never reserves for invalid input. */
 async function admitOrRefuse(res, address, units, label) {
   if (!address || !MINT_PATTERN.test(address)) {
@@ -917,7 +635,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "OPTIONS") {
       res.writeHead(204, {
         "access-control-allow-origin": "*",
-        "access-control-allow-methods": "GET, POST, OPTIONS",
+        "access-control-allow-methods": "GET, OPTIONS",
         "access-control-allow-headers": "content-type"
       });
 
@@ -931,7 +649,6 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, {
         status: "ok",
         service: "Understory",
-        ai_configured: Boolean(AI_KEY),
         coingecko_configured: Boolean(CG_KEY)
       });
     }
@@ -954,12 +671,7 @@ const server = http.createServer(async (req, res) => {
           const tokenBudget = createCallBudget({ cg, maxCalls: TOKEN_LOOKUP_CALLS, retry: CG_RETRY });
           return tokenSnapshot(address, tokenBudget);
         });
-        const snapshotId = storeSnapshot(snapshot);
-
-        return json(res, 200, {
-          ...snapshot,
-          snapshot_id: snapshotId
-        });
+        return json(res, 200, snapshot);
       } finally {
         reservation.settle();                           // releases only the calls that were reserved but never sent
       }
@@ -1022,55 +734,7 @@ const server = http.createServer(async (req, res) => {
           `The investigation hit its hard time limit (${Math.round(HARD_TIMEOUT_MS / 1000)} s) and in-flight requests were cancelled. The results are partial.`
         ];
       }
-      // Only the compact evidence packet is kept for /api/ask; the bounded record set goes to the browser only.
-      const snapshotId = storeSnapshot(JSON.parse(redact(JSON.stringify(buildAiContext(investigation)))));
-      return json(res, 200, {
-        ...investigation,
-        snapshot_id: snapshotId
-      });
-    }
-
-    if (
-      req.method === "POST" &&
-      url.pathname === "/api/ask"
-    ) {
-      if (rateLimited(req, res, "ask")) return;
-      const body = await readBody(req);
-      const question = String(body.question || "").trim();
-
-      if (!question) {
-        return json(res, 400, {
-          error: "Enter a question first."
-        });
-      }
-
-      if (question.length > 2000) {
-        return json(res, 400, {
-          error:
-            "Question is too long. Keep it under 2,000 characters."
-        });
-      }
-
-      const snapshot = getSnapshot(body.snapshot_id);
-
-      if (!snapshot) {
-        return json(res, 410, {
-          error:
-            "This token snapshot has expired or is unavailable. Inspect the token again before asking."
-        });
-      }
-
-      let result;
-
-      try {
-        result = await askAgent(snapshot, question);
-      } catch (error) {
-        // askAgent builds its own user-facing messages, so they are safe to show.
-        error.statusCode = error.statusCode || 502;
-        throw error;
-      }
-
-      return json(res, 200, result);
+      return json(res, 200, investigation);
     }
 
     if (

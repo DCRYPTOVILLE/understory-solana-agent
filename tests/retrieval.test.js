@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { LIMITS, buildAiContext, fetchTrades, runInvestigation } from "../lib/investigate.js";
+import { LIMITS, fetchTrades, runInvestigation } from "../lib/investigate.js";
 import { callWithRetry, mergeIntervals, retrieveTrades } from "../lib/retrieval.js";
 import { compareEvents } from "../public/core.js";
 import { MINT, pool, snapshot } from "./fixtures.js";
@@ -285,32 +285,19 @@ test("when everything fits the cap, every analysed record is returned", async ()
   assert.equal(inv.trades.length, 5000);
 });
 
-test("the AI evidence packet carries full-dataset statistics and retrieval completeness, not raw trades", async () => {
-  const { inv } = await bigInvestigation(800);
-  const ctx = buildAiContext(inv);
-  assert.equal(ctx.trade_retrieval.records_analysed, 5000);
-  assert.equal(ctx.trade_retrieval.records_returned_to_browser, 800);
-  assert.equal(ctx.trade_statistics_of_retrieved_records_only.sell_count, inv.stats.sell_count);
-  assert.equal(ctx.trade_retrieval.coverage.fully_covered, true);
-  assert.equal(ctx.trade_retrieval.stop_reason, "complete");
-  assert.ok(ctx.trade_retrieval.api_calls > 1);
-  assert.ok(!("trades" in ctx));
-  assert.ok(JSON.stringify(ctx).length < 40000);
-});
-
-test("a partial investigation tells the AI packet it is partial and where the gaps are", async () => {
+test("a partial investigation reports that it is partial and where the gaps are", async () => {
   const rows = genRows(4000, FROM, TO);
   const inv = await runInvestigation({
     cg: makeProvider(rows), snapshot: snapshot([pool({ dex: "raydium" })]), range: { from: FROM * 1000, to: TO * 1000 },
     limits: { ...LIMITS, ...FAST, tradePageSize: 50, maxCalls: 8 }, now: TO * 1000 + 1000
   });
-  const ctx = buildAiContext(inv);
-  assert.equal(ctx.trade_retrieval.is_partial, true);
-  assert.equal(ctx.trade_retrieval.coverage.fully_covered, false);
-  assert.ok(ctx.trade_retrieval.coverage.covered_percent_of_requested_period < 100);
-  assert.ok(ctx.trade_retrieval.coverage.gap_count >= 1);
-  assert.ok(ctx.trade_retrieval.coverage.first_gaps.length >= 1);
-  assert.equal(ctx.trade_retrieval.stop_reason, "call_budget");
+  const m = inv.trades_meta;
+  assert.equal(m.is_partial, true);
+  assert.equal(m.coverage.fully_covered, false);
+  assert.ok(m.coverage.fraction < 1);
+  assert.ok(m.coverage.gap_count >= 1);
+  assert.ok(m.coverage.gaps.length >= 1);
+  assert.equal(m.stop_reason, "call_budget");
   assert.ok(inv.findings.some(f => f.code === "TRADE_COVERAGE_PARTIAL"));
   assert.ok(inv.limitations.some(l => /not retrieved/.test(l)));
 });

@@ -27,7 +27,6 @@ When a token's liquidity and price deteriorate, the usual tools show a falling c
 2. Understory discovers the token's pools, queries liquidity events for pools on supported DEXs, and retrieves swap trades across all pools.
 3. It normalises the records and calculates statistics (buy/sell counts and volume, distinct buyers and sellers, seller concentration, size distribution, activity over time).
 4. It merges liquidity events and swaps into one timeline and writes a descriptive report.
-5. Optionally, an AI model explains the findings. It receives a compact evidence packet and is instructed not to invent data or give advice.
 
 Every figure is labelled **API** (returned by the provider), **CALC** (calculated by Understory from retrieved records) or **N/A** (unavailable, never treated as zero).
 
@@ -48,19 +47,17 @@ Open http://localhost:3000. Health check: http://localhost:3000/api/health.
 | Variable | Purpose |
 | --- | --- |
 | `COINGECKO_API_KEY` | CoinGecko API key. Used server-side only. |
-| `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_MODEL` | OpenAI-compatible provider (OpenRouter by default) for the AI explanation. |
-| `OPENAI_MAX_TOKENS` | Optional. Default 1200. Raise it for reasoning models. |
 | `PORT` | Optional. Default 3000. Hosting platforms set this; the server listens on it on all interfaces. |
 | `INVESTIGATE_BUDGET_MS` | Optional. Default 40000. Trade retrieval stops after this long and the dataset is marked partial, so a response lands before typical proxy timeouts. |
 | `INVESTIGATE_MAX_CALLS` | Optional. Default 300. **Per-investigation total** of CoinGecko calls that were actually sent, across token snapshot, trades and liquidity events, retries included (about 1 credit per call). A call that is cancelled while it waits in the request gate is not sent and is not counted. The total is returned as `provider_calls`. Very small values are allowed; see *Small call budgets* below. |
 | `INVESTIGATE_HARD_TIMEOUT_MS` | Optional. Default `INVESTIGATE_BUDGET_MS` + 15000 (clamped 1000 to 180000). At this point the investigation is cancelled: in-flight provider requests and retry waits are aborted, no new request starts, and the concurrency slot is released only after the work has stopped. Partial results are returned with a limitation line, or HTTP 504 if the token snapshot did not finish. `INVESTIGATE_ABORT_GRACE_MS` (default 3000) is how long the server waits for cancelled work to settle before answering 504. |
 | `CG_MIN_CALL_GAP_MS` | Optional. Default 150 (about 400 requests per minute). **Process-wide** minimum gap between CoinGecko request starts, shared by every investigation and every endpoint (snapshot, trades, liquidity events, retries). The documented limit for this plan is 500 requests per minute. A 429 pauses the gate for the Retry-After time (at most 30 s). |
-| `CG_CLOCK_SKEW_MS` | Optional. Default 5000. A requested end later than now minus this allowance is moved back to it, because CoinGecko rejects a future `to`. Historical windows are unchanged. When the end was moved, the response (`period`) carries `end_moved_back_for_clock_skew_ms` (the actual adjustment: the requested end minus the end used) and `clock_skew_allowance_ms` (this setting). **The web interface does not display this adjustment separately.** It shows the end that was actually used as the requested period end, and the same fields are in the downloaded JSON and the AI evidence packet. |
+| `CG_CLOCK_SKEW_MS` | Optional. Default 5000. A requested end later than now minus this allowance is moved back to it, because CoinGecko rejects a future `to`. Historical windows are unchanged. When the end was moved, the response (`period`) carries `end_moved_back_for_clock_skew_ms` (the actual adjustment: the requested end minus the end used) and `clock_skew_allowance_ms` (this setting). **The web interface does not display this adjustment separately.** It shows the end that was actually used as the requested period end, and the same fields are in the downloaded JSON. |
 | `INVESTIGATE_MAX_RECORDS` | Optional. Default 60000. Retrieval stops starting new calls once this many unique trades are held. |
 | `INVESTIGATE_CONCURRENCY` | Optional. Default 5, maximum 5. Parallel time slices. |
 | `INVESTIGATE_BROWSER_TRADES` | Optional. Default 3000. Trade records sent to the browser; statistics always use every analysed record. |
 | `INVESTIGATE_MAX_CONCURRENT` | Optional. Default 2. Investigations running at once before new ones get HTTP 503. |
-| `RATE_LIMIT_INVESTIGATE_PER_MIN`, `RATE_LIMIT_ASK_PER_MIN`, `RATE_LIMIT_TOKEN_PER_MIN` | Optional. Per-client limits (defaults 6, 6, 20). See **Client identification** below. |
+| `RATE_LIMIT_INVESTIGATE_PER_MIN`, `RATE_LIMIT_TOKEN_PER_MIN` | Optional. Per-client limits (defaults 6, 20). See **Client identification** below. |
 | `TRUSTED_PROXY_HOPS` | Optional. Default 0: the socket address is used and `X-Forwarded-For` is ignored. Set N only after verifying that exactly N trusted proxies append to `X-Forwarded-For` in front of this process. The client is then the Nth entry from the right. |
 | `CLIENT_IP_HEADER` | Optional. Name of a single-value header written by a trusted edge. Use only if the app cannot be reached except through that edge. |
 | `CLIENT_IP_DIAGNOSTICS` | Optional. `1` logs the socket address and `X-Forwarded-For` of the first 20 requests, to verify the hop count. |
@@ -99,13 +96,13 @@ Keys are read only by the Node server. The browser never receives them, and the 
 - Restarts cannot normally be forced by a visitor: a service receiving traffic is not spun down, the memory guard refuses new investigations before memory runs out, and errors inside a request are caught per request. Treat that as a reason the risk is small, not as a guarantee.
 
 **Authentication, headers and crashes**
-- Optional HTTP Basic authentication (above). `/api/health` stays open so platform health checks work; it reveals only whether the keys are configured.
+- Optional HTTP Basic authentication (above). `/api/health` stays open so platform health checks work; it reveals only whether the CoinGecko key is configured.
 - Every response carries `X-Content-Type-Options`, `X-Frame-Options: DENY`, `Referrer-Policy`, `Permissions-Policy`, cross-origin isolation headers and a Content-Security-Policy (`script-src 'self'`, no inline scripts). `Strict-Transport-Security` is added when the proxy reports HTTPS. The policy was derived from reading the frontend and is checked by a test that fails if the frontend gains an inline script or event handler. **It has not been verified in a real browser.** If the interface misbehaves after deployment, set `CSP_MODE=report-only` or `off` and check the browser console. One inline `onerror` attribute (the token logo) was replaced by an equivalent event listener so the policy does not block it.
 - A fatal error (uncaught exception or unhandled promise rejection) is logged with secrets redacted and the process **exits with status 1** so the platform restarts it. Nothing is swallowed. SIGTERM and SIGINT close the server gracefully (up to 25 s).
 
 **Deploying on Render Free: required settings**
 1. Build command: none (`npm install` is harmless; there are no dependencies). Start command: `npm start`. Node 20.12 or newer. Health check path: `/api/health`.
-2. Secrets only in the Render dashboard: `COINGECKO_API_KEY`, `OPENAI_API_KEY` (and `OPENAI_MODEL` if you use one).
+2. Secrets only in the Render dashboard: `COINGECKO_API_KEY`.
 3. Access: `BASIC_AUTH_USER` and `BASIC_AUTH_PASS` (long and random). Give the credentials to judges in the submission notes.
 4. Protection: `CG_MONTHLY_RESERVE_CALLS` (a starting value of `250000`), `CG_DAILY_CALL_CAP` (default `5000` or lower).
 5. Conservative limits: `INVESTIGATE_MAX_CALLS=100`, `INVESTIGATE_MAX_CONCURRENT=1`, `CG_MIN_CALL_GAP_MS=300`. Leave `TRUSTED_PROXY_HOPS` at 0 until verified.
@@ -155,7 +152,7 @@ It has no wallet connection, program or payment features.
 ## Testing
 
 ```powershell
-npm test                                                   # 199 automated tests (node:test), no network or keys needed
+npm test                                                   # 196 automated tests (node:test), no network or keys needed
 node --env-file=.env scripts/live-check.mjs <mint> 24      # live CoinGecko check: mapped fields vs raw API response
 node --env-file=.env scripts/live-check.mjs 8eV23vBiARH2QEWmC2F1EQPV8An69FQCXQXBUdBu8fA1 --from=2026-12-09T02:45 --to=2026-12-09T03:00 --server-budget=20 --max-total-calls=25
 node scripts/browser-check.mjs                             # headless Edge/Chrome end-to-end + mobile layout check (server must be running)
@@ -173,8 +170,8 @@ The tests use fixtures shaped like the documented CoinGecko responses. They neve
 ## Project layout
 
 ```
-server.js               HTTP server, CoinGecko client, /api/token, /api/investigate, /api/ask, static files
-lib/investigate.js      Pool/LP/trade retrieval, normalisation, statistics, payload bounding, findings, AI evidence packet
+server.js               HTTP server, CoinGecko client, /api/token, /api/investigate, static files
+lib/investigate.js      Pool/LP/trade retrieval, normalisation, statistics, payload bounding, findings
 lib/retrieval.js        Budgeted time-sliced trade retrieval engine (retry, Retry-After, coverage accounting, cursor-progress checks)
 lib/callbudget.js      Per-investigation total call budget and cancellation signal
 lib/supervise.js       Hard timeout, cancellation and slot release for one investigation
@@ -190,7 +187,7 @@ scripts/                Live and browser verification scripts
 
 ## Existing-project disclosure (hackathon eligibility)
 
-Understory began as **"Understory — Solana Token Context Agent"**: a token-info and pool-snapshot Q&A tool (`/api/token`, `/api/ask`, and a single-page UI). Its files carry a Windows creation timestamp of 1 December 2026, 23:56. This folder is not a Git repository, so there is no commit history to confirm dates.
+Understory began as **"Understory — Solana Token Context Agent"**: a token-info and pool-snapshot Q&A tool (`/api/token`, `/api/ask`, and a single-page UI). The `/api/ask` AI route has since been removed from the application. Its files carry a Windows creation timestamp of 1 December 2026, 23:56. This folder is not a Git repository, so there is no commit history to confirm dates.
 
 The **qualifying new, clearly separate feature** is **Exit Forensics**, built on 9 December 2026 (per the file timestamps of the new files):
 
@@ -198,13 +195,12 @@ The **qualifying new, clearly separate feature** is **Exit Forensics**, built on
 - Liquidity-provider event retrieval and pool coverage model.
 - Swap trade retrieval with partial-coverage tracking and exact time boundaries.
 - Deterministic sell-flow statistics, exit timeline, evidence report and exports.
-- A rebuilt multi-view interface and AI explanation grounded in the evidence packet.
+- A rebuilt multi-view interface.
 
 **Owner action:** confirm these dates against your own records (for example the first commit once the repository is created) before submitting. This README does not establish them independently.
 
 ## Known limitations and owner actions
 
-- **AI model:** the AI explanation is optional and the investigation never depends on it. The model in the current `.env` (`liquid/lfm-3-1.7b:free`) is a mandatory-reasoning 1.7B model. It either hits OpenRouter's upstream free-tier rate limit (HTTP 429) or spends the 1,200-token default on reasoning and returns no answer. `nvidia/nemotron-3.5-lightning:free` with `OPENAI_MAX_TOKENS=8000` produced coherent, hedged answers in testing, but free models can still be rate-limited. When the provider fails, the report page says the AI explanation is unavailable and that nothing else depends on it.
 - Not yet provided: a deployment URL, repository URL and demo video. These need to be created by the owner.
 - This folder is a Git repository (`master`). `.env` is in `.gitignore` and must never be committed; `content/` (a separate clone of CoinGecko guides that is not used by Understory) and `backup/` are ignored too. Before publishing, confirm that `git status` shows no `.env` and decide whether to publish the screenshots in `docs/screenshots/`.
 - **The daily CoinGecko cap is in memory and resets on every restart.** A daily cap and an optional monthly-reserve check exist (see *Usage protection*), but a restart (deploy, crash, Render restart, spin-down) resets the daily counter. Only the monthly-reserve check, which reads CoinGecko's own counter, survives a restart, and it is off unless `CG_MONTHLY_RESERVE_CALLS` is set. Per-client rate limits are not a substitute for a global cap. Do not expose a deployment without authentication and the monthly reserve.

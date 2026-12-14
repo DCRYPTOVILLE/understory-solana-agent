@@ -7,7 +7,7 @@ import { createCallBudget } from "../lib/callbudget.js";
 import { resolveClientIp, normalizeIp } from "../lib/clientip.js";
 import { BudgetStop } from "../lib/retrieval.js";
 import { parseRange, CLOCK_SKEW_MS } from "../lib/investigate.js";
-import { formatCoveragePercent, coveragePercentNumber, describeTradeCoverage } from "../public/core.js";
+import { formatCoveragePercent, describeTradeCoverage } from "../public/core.js";
 
 /** A deterministic clock: sleeping advances time exactly. */
 function fakeClock(start = 1000) {
@@ -248,8 +248,6 @@ test("F2: 99.96% is never displayed as 100% unless the run is fully covered", ()
   assert.equal(formatCoveragePercent(0, false), "0%");
   assert.equal(formatCoveragePercent(0.0004, false), "<0.1%");
   assert.equal(formatCoveragePercent(0.5, false), "50.0%");
-  assert.ok(coveragePercentNumber(0.9996, false) < 100);
-  assert.equal(coveragePercentNumber(1, true), 100);
 });
 test("F2: the report text for a 99.96% partial run keeps the gap count and never says complete", () => {
   const text = describeTradeCoverage({

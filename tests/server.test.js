@@ -10,7 +10,6 @@ import { MINT, WSOL } from "./fixtures.js";
 import { genRows, makeProvider } from "./provider.js";
 
 const SECRET = "fake-coingecko-key-0123456789";
-const AI_SECRET = "fake-ai-key-9876543210";
 const NOW = Math.floor(Date.now() / 1000);
 const FROM = NOW - 3600, TO = NOW - 60;
 const query = (a = MINT) => `/api/investigate?address=${a}&from=${new Date(FROM * 1000).toISOString()}&to=${new Date(TO * 1000).toISOString()}`;
@@ -48,7 +47,7 @@ async function startApp(env, cgPort) {
   const cwd = mkdtempSync(`${tmpdir()}/understory-srv-`);
   const child = spawn(process.execPath, [fileURLToPath(new URL("../server.js", import.meta.url))], {
     cwd, stdio: ["ignore", "pipe", "pipe"],
-    env: { PATH: process.env.PATH, PORT: String(port), COINGECKO_API_KEY: SECRET, OPENAI_API_KEY: AI_SECRET,
+    env: { PATH: process.env.PATH, PORT: String(port), COINGECKO_API_KEY: SECRET,
       COINGECKO_BASE_URL: `http://127.0.0.1:${cgPort}`, CG_MIN_CALL_GAP_MS: "0", INVESTIGATE_BUDGET_MS: "8000", ...env }
   });
   let log = "";
@@ -79,8 +78,7 @@ test("server: a large investigation is analysed in full, returned bounded and co
     assert.ok(body.trades_meta.retrieval.calls >= 14);
     assert.ok(text.length < 700_000, `payload ${text.length} bytes`);
     assert.deepEqual([...fake.seen.keys], [SECRET]);                 // the server authenticates upstream...
-    assert.ok(!text.includes(SECRET) && !text.includes(AI_SECRET));  // ...and never echoes credentials
-    assert.ok(body.snapshot_id);
+    assert.ok(!text.includes(SECRET));                              // ...and never echoes credentials
   });
 });
 
@@ -147,8 +145,8 @@ test("server: errors are safe to show: validation messages are kept, upstream me
 
     const unknown = await fetch(app.base + "/api/does-not-exist");
     assert.equal(unknown.status, 404);
-    const badBody = await fetch(app.base + "/api/ask", { method: "POST", headers: { "content-type": "application/json" }, body: "{not json" });
-    assert.equal(badBody.status, 400);
+    const removed = await fetch(app.base + "/api/ask", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ question: "hi", snapshot_id: "x" }) });
+    assert.equal(removed.status, 404, "the AI route no longer exists");
   });
 });
 

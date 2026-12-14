@@ -15,7 +15,6 @@ const state = {
   inv: null, loading: false, error: null, step: 0, reqSeq: 0,
   lq: { kind: "all", pool: "all", win: "all", page: 1 },
   tl: { cats: { LP_ADD: true, LP_REMOVE: true, SWAP_SELL: true, SWAP_BUY: false }, win: "all", limit: PAGE },
-  ai: { loading: false, text: null, error: null, meta: null, forId: null },
   open: new Set()
 };
 
@@ -156,7 +155,6 @@ async function investigate(mint) {
   if (pe) { state.error = pe; render(); return; }
   const seq = ++state.reqSeq;
   state.mint = mint; state.loading = true; state.error = null; state.step = 0;
-  state.ai = { loading: false, text: null, error: null, meta: null, forId: null };
   state.open.clear(); state.lq.page = 1; state.tl.limit = PAGE; state.inv = null;
   location.hash = "#/token";
   render();
@@ -175,30 +173,6 @@ async function investigate(mint) {
     clearInterval(tick);
     if (seq === state.reqSeq) { state.loading = false; render(); }
   }
-}
-
-async function explain() {
-  const inv = state.inv;
-  if (!inv?.snapshot_id) return;
-  const id = inv.snapshot_id;
-  state.ai = { loading: true, text: null, error: null, meta: null, forId: id }; render();
-  let next;
-  try {
-    const res = await fetch("/api/ask", {
-      method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        snapshot_id: id,
-        question: "Explain this investigation: first state exactly what trade and liquidity data was and was not retrieved, then what liquidity activity and selling activity the retrieved records show, how concentrated or distributed the sellers are, and what cannot be concluded. Do not speculate beyond the records."
-      })
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || `Request failed (HTTP ${res.status})`);
-    next = { loading: false, text: data.answer, error: null, meta: { model: data.model }, forId: id };
-  } catch (e) {
-    next = { loading: false, text: null, error: e.message, meta: null, forId: id };
-  }
-  if (state.inv?.snapshot_id !== id) return;          // the user moved to another investigation
-  state.ai = next; render();
 }
 
 /* ---------- shared view pieces ---------- */
@@ -577,7 +551,6 @@ function reportText(inv) {
   }
   L.push("", "FINDINGS"); (inv.findings || []).forEach(f => L.push(`- [${f.kind}] ${f.text}`));
   L.push("", "DATA LIMITATIONS"); (inv.limitations || []).forEach(x => L.push(`- ${x}`));
-  if (state.ai.text && state.ai.forId === inv.snapshot_id) L.push("", "AI EXPLANATION (generated text from the records above; not evidence)", state.ai.text);
   L.push("", "On-chain data provided by GeckoTerminal (https://www.geckoterminal.com). Powered by CoinGecko API (https://www.coingecko.com/en/api/).");
   return L.join("\n");
 }
@@ -624,12 +597,7 @@ function viewReport() {
   <div class="panel report-sec"><h3>7 · Data limitations</h3><ul class="plain">${(inv.limitations || []).map(x => `<li>${esc(x)}</li>`).join("")}</ul></div>
   <div class="panel report-sec"><h3>8 · Evidence references</h3>
     <p class="muted">${esc(refs)} Every table row links to its transaction on Solscan where a signature was supplied. Sender addresses are transaction signers, not verified owners.</p>
-    <p class="muted">Sources: ${(inv.sources || []).map(esc).join(" · ")}.</p>${attrib("chain")}</div>
-  <div class="panel"><h3>AI explanation ${tag("warn", "GENERATED TEXT")}</h3>
-    <p class="muted">Optional. The model receives a compact packet of this investigation (period, retrieval status, coverage, findings, limitations) and is instructed not to invent data, accuse wallets or give investment advice. Treat it as a reading aid, not evidence.</p>
-    ${state.ai.loading ? `<div class="loading"><div class="spin"></div>Generating explanation…</div>` : state.ai.text ? `<div class="ai-out">${esc(state.ai.text)}</div><p class="dim" style="font-size:12px;margin-top:10px">Model: ${esc(state.ai.meta?.model || "unknown")}</p>` : ""}
-    ${state.ai.error ? `<div class="note err" role="alert"><b>The AI explanation is unavailable.</b> ${esc(state.ai.error)}<br><span class="dim">The investigation, statistics, findings and exports above do not depend on it.</span></div>` : ""}
-    <button class="btn" id="explainBtn" ${state.ai.loading ? "disabled" : ""}>${state.ai.text ? "Regenerate" : "Explain findings"}</button></div>`;
+    <p class="muted">Sources: ${(inv.sources || []).map(esc).join(" · ")}.</p>${attrib("chain")}</div>`;
 }
 
 function viewMethodology() {
@@ -671,7 +639,6 @@ function viewMethodology() {
     <tr><td>Token lookup &amp; pool discovery</td><td>${tag("add", "LIVE")}</td><td class="muted">/api/investigate</td></tr>
     <tr><td>Liquidity events</td><td>${tag("add", "LIVE")}</td><td class="muted">PumpSwap, Meteora DAMM v2 only</td></tr>
     <tr><td>Token trades</td><td>${tag("add", "LIVE")}</td><td class="muted">30-day window, budgeted parallel slices, bounded browser payload</td></tr>
-    <tr><td>AI explanation</td><td>${tag("add", "LIVE")}</td><td class="muted">server-side OpenAI-compatible client (OpenRouter)</td></tr>
     <tr><td>Unsupported-DEX LP events</td><td>${tag("na", "UNAVAILABLE")}</td><td class="muted">awaiting a data source</td></tr>
     <tr><td>Wallet relationship / funding analysis</td><td>${tag("na", "NOT IMPLEMENTED")}</td><td class="muted">no coordination claims are made</td></tr>
   </tbody></table></div>${attrib("chain")}</div>`;
@@ -725,13 +692,11 @@ function bind(root) {
   const tw = $("#tlWin", root); if (tw) tw.onchange = () => { state.tl.win = tw.value; state.tl.limit = PAGE; render(); };
   const more = $("#tlMore", root); if (more) more.onclick = () => { state.tl.limit += PAGE; render(); };
 
-  const ex2 = $("#explainBtn", root); if (ex2) ex2.onclick = explain;
   const cr = $("#copyReport", root); if (cr) cr.onclick = () => copy(reportText(state.inv), "Report copied");
   const dj = $("#dlJson", root); if (dj) dj.onclick = downloadJson;
 }
 
 function exportPayload(inv) {
-  const { snapshot_id, ...data } = inv;
   return {
     export_meta: {
       product: "Understory — Solana Exit Forensics",
@@ -739,8 +704,7 @@ function exportPayload(inv) {
       notes: "trades_meta.requested_period is what the user asked for; trades_meta.observed is what the retrieved records actually cover. Statistics describe every analysed record (payload.records_analysed); the trades array holds only the records returned to the browser (payload.records_returned). trades_meta.coverage states which parts of the requested period were actually retrieved. Missing USD values are counted, never treated as zero.",
       attribution: "On-chain data provided by GeckoTerminal (https://www.geckoterminal.com). Powered by CoinGecko API (https://www.coingecko.com/en/api/)."
     },
-    ...data,
-    ai_explanation: state.ai.text && state.ai.forId === snapshot_id ? { generated_text_not_evidence: state.ai.text, model: state.ai.meta?.model || null } : null
+    ...inv
   };
 }
 function downloadJson() {

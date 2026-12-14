@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { LIMITS, buildAiContext, runInvestigation } from "../lib/investigate.js";
+import { LIMITS, runInvestigation } from "../lib/investigate.js";
 import { mergeTimeline } from "../public/core.js";
 import { MINT, OTHER, RANGE, T0, WSOL, fakeCg, httpError, lpRow, pool, snapshot, tradeRow } from "./fixtures.js";
 
@@ -97,25 +97,13 @@ test("a failed pool lookup is reported as discovery failure, not as 'no pools'",
   assert.equal(r.liquidity.summary.queried, 0);
 });
 
-/* ---------- memory: only the compact packet is retained for the AI ---------- */
-test("the AI evidence packet stays small however many trades were retrieved", async () => {
-  const rows = Array.from({ length: 3000 }, (_, i) => tradeRow({ n: i + 1, at: RANGE.to - i * 100 }));
-  const pages = []; for (let i = 0; i < rows.length; i += 300) pages.push(rows.slice(i, i + 300));
-  const r = await inv({ trades: pages, lp: { PoolA: [[]] } }, snapshot(), { splitAfterPages: 1000 });   // fixture ignores time windows: keep one cursor chain
-  const full = JSON.stringify(r).length, packet = JSON.stringify(buildAiContext(r)).length;
-  assert.ok(full > 1_000_000, "full investigation is large");
-  assert.ok(packet < 40_000, `packet is ${packet} bytes`);
-  assert.equal(buildAiContext(r).kind, "investigation");
-  assert.ok(!("trades" in buildAiContext(r)));
-});
-
 /* ---------- deployment: boots without .env, honours PORT, never serves secrets ---------- */
 test("server starts with plain `node server.js`, no .env file, binds PORT, and leaks no secrets", async () => {
   const port = 20000 + Math.floor(Math.random() * 20000);
   const SECRET = "test-secret-key-value-9f3a1c";
   const cwd = mkdtempSync(`${tmpdir()}/understory-`);                       // no .env here
   const server = fileURLToPath(new URL("../server.js", import.meta.url));
-  const child = spawn(process.execPath, [server], { cwd, env: { PATH: process.env.PATH, PORT: String(port), COINGECKO_API_KEY: SECRET, OPENAI_API_KEY: SECRET + "-ai" }, stdio: ["ignore", "pipe", "pipe"] });
+  const child = spawn(process.execPath, [server], { cwd, env: { PATH: process.env.PATH, PORT: String(port), COINGECKO_API_KEY: SECRET }, stdio: ["ignore", "pipe", "pipe"] });
   let out = "";
   child.stdout.on("data", d => (out += d)); child.stderr.on("data", d => (out += d));
   try {
@@ -125,7 +113,7 @@ test("server starts with plain `node server.js`, no .env file, binds PORT, and l
     const get = async p => { const r = await fetch(`http://127.0.0.1:${port}${p}`); return { status: r.status, text: await r.text(), type: r.headers.get("content-type") }; };
     const health = await get("/api/health");
     assert.equal(health.status, 200);
-    assert.deepEqual(JSON.parse(health.text), { status: "ok", service: "Understory", ai_configured: true, coingecko_configured: true });
+    assert.deepEqual(JSON.parse(health.text), { status: "ok", service: "Understory", coingecko_configured: true });
     const served = [];
     for (const p of ["/", "/app.js", "/core.js", "/styles.css"]) { const r = await get(p); assert.equal(r.status, 200, p); served.push(r.text); }
     assert.match((await get("/core.js")).type, /javascript/);

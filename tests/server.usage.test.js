@@ -11,7 +11,6 @@ import { MINT, WSOL } from "./fixtures.js";
 import { genRows, makeProvider } from "./provider.js";
 
 const SECRET = "fake-coingecko-key-0123456789";
-const AI_SECRET = "fake-ai-key-9876543210";
 const NOW = Math.floor(Date.now() / 1000);
 const FROM = NOW - 3600, TO = NOW - 60;
 const query = (a = MINT) => `/api/investigate?address=${a}&from=${new Date(FROM * 1000).toISOString()}&to=${new Date(TO * 1000).toISOString()}`;
@@ -53,7 +52,7 @@ async function fakeCoinGecko({ rows = genRows(60, FROM, TO), stall = new Set(), 
 }
 
 const baseEnv = (cgPort, port, extra = {}) => ({
-  PATH: process.env.PATH, PORT: String(port), COINGECKO_API_KEY: SECRET, OPENAI_API_KEY: AI_SECRET, COINGECKO_BASE_URL: `http://127.0.0.1:${cgPort}`,
+  PATH: process.env.PATH, PORT: String(port), COINGECKO_API_KEY: SECRET, COINGECKO_BASE_URL: `http://127.0.0.1:${cgPort}`,
   CG_MIN_CALL_GAP_MS: "0", INVESTIGATE_BUDGET_MS: "8000", RATE_LIMIT_INVESTIGATE_PER_MIN: "100", RATE_LIMIT_TOKEN_PER_MIN: "100", ...extra
 });
 async function startApp(env, cgPort) {
@@ -147,7 +146,7 @@ test("daily cap: a cap below the investigation budget is reported at startup, an
     assert.match(app.log(), /Usage protection: daily cap 10 CoinGecko calls per UTC day \(in memory: a restart resets it\)/);
     assert.match(app.log(), /INVESTIGATE_MAX_CALLS \(20\) is above CG_DAILY_CALL_CAP \(10\)/);
     assert.match(app.log(), /Deployment warning: .*monthly reserve check is off.*basic authentication is not configured/);
-    assert.ok(!app.log().includes(SECRET) && !app.log().includes(AI_SECRET), "no secret in the log");
+    assert.ok(!app.log().includes(SECRET), "no secret in the log");
   });
 });
 
@@ -217,13 +216,12 @@ test("basic auth: everything except /api/health requires the configured credenti
   await withApp({ env }, async (app, fake) => {
     const health = await fetch(app.base + "/api/health");
     assert.equal(health.status, 200);
-    assert.deepEqual(await health.json(), { status: "ok", service: "Understory", ai_configured: true, coingecko_configured: true }, "the health body is unchanged");
+    assert.deepEqual(await health.json(), { status: "ok", service: "Understory", coingecko_configured: true }, "the health body only reports the CoinGecko key");
     for (const path of ["/", "/app.js", "/api/investigate?address=" + MINT, "/api/token?address=" + MINT]) {
       const res = await fetch(app.base + path);
       assert.equal(res.status, 401, path);
       assert.match(res.headers.get("www-authenticate"), /^Basic realm="Understory"/);
     }
-    assert.equal((await fetch(app.base + "/api/ask", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ question: "hi", snapshot_id: "x" }) })).status, 401);
     assert.equal((await fetch(app.base + query(), { headers: bearer("judge", "wrong-password-123") })).status, 401);
     assert.equal((await fetch(app.base + query(), { headers: bearer("intruder", "correct-horse-battery") })).status, 401);
     assert.equal(fake.log.length, 0, "no CoinGecko request was made for any refused request");

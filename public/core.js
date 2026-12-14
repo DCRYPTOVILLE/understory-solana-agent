@@ -147,13 +147,6 @@ export function formatCoveragePercent(fraction, fullyCovered) {
   return `${(Math.floor(p * 10) / 10).toFixed(1)}%`;
 }
 
-/** Numeric form of the same rule (for machine-readable packets): never 100 unless fully covered. */
-export function coveragePercentNumber(fraction, fullyCovered) {
-  if (fullyCovered === true) return 100;
-  if (!(fraction > 0)) return 0;
-  return Math.min(99.99, Math.floor(Math.min(fraction, 1) * 10000) / 100);
-}
-
 /** Human-readable statement of what the trade dataset actually covers. */
 export function describeTradeCoverage(meta) {
   if (!meta) return "Trade coverage unknown.";

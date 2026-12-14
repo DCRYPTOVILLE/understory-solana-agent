@@ -86,7 +86,7 @@ test("the CSP still fits the bundled frontend: no inline scripts, no inline even
     assert.ok(!/\beval\s*\(|new Function\s*\(/.test(text), `${name} uses eval`);
   }
   const fetches = [...app.matchAll(/fetch\(\s*(["'`])([^"'`]+)\1/g)].map(m => m[2]);
-  assert.ok(fetches.length >= 2);
+  assert.ok(fetches.length >= 1, "the investigation request is still found by this check");
   for (const target of fetches) assert.ok(target.startsWith("/"), `fetch target ${target} is not same-origin`);
 });
 

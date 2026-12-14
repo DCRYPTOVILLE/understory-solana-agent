@@ -29,7 +29,7 @@ ws.addEventListener("message", ev => {
   if (m.id && pending.has(m.id)) { pending.get(m.id)(m); pending.delete(m.id); }
   if (m.method === "Runtime.exceptionThrown") consoleErrors.push("exception: " + (m.params.exceptionDetails.exception?.description || m.params.exceptionDetails.text));
   if (m.method === "Runtime.consoleAPICalled" && m.params.type === "error") consoleErrors.push("console.error: " + m.params.args.map(a => a.value ?? a.description).join(" "));
-  if (m.method === "Log.entryAdded" && m.params.entry.level === "error" && !/favicon|\/api\/ask/.test(m.params.entry.url || "")) consoleErrors.push("log: " + m.params.entry.text + " " + (m.params.entry.url || ""));
+  if (m.method === "Log.entryAdded" && m.params.entry.level === "error" && !/favicon/.test(m.params.entry.url || "")) consoleErrors.push("log: " + m.params.entry.text + " " + (m.params.entry.url || ""));
 });
 const send = (method, params = {}) => new Promise(res => { const i = ++id; pending.set(i, res); ws.send(JSON.stringify({ id: i, method, params })); });
 const ev = async expr => { const r = await send("Runtime.evaluate", { expression: expr, awaitPromise: true, returnByValue: true }); if (r.result.exceptionDetails) throw new Error(r.result.exceptionDetails.exception?.description || "eval failed"); return r.result.result.value; };
@@ -144,22 +144,6 @@ const exp = await ev("(() => { const e = window.__understory.exportPayload(windo
 check("JSON export has period, observed window, retrieval status, LP coverage, findings, limitations", ["period", "trades_meta", "liquidity", "stats", "findings", "limitations", "export_meta", "payload"].every(k => exp.keys.includes(k)) && ["requested_period", "observed", "status", "is_partial", "anomalous", "coverage", "retrieval"].every(k => exp.meta.includes(k)));
 check("JSON export has no credentials or snapshot id", !exp.leak && !exp.hasSnap);
 await shot("05-report.png");
-
-// AI explanation + stale-response guard
-await ev("document.querySelector('#explainBtn').click()");
-check("AI loading state", await ev("!!document.querySelector('.ai-out, .loading .spin, .note.err')"));
-const aiDone = await until("!window.__understory.state.ai.loading", 180000);
-const ai = await ev("({ text: window.__understory.state.ai.text, error: window.__understory.state.ai.error })");
-check("AI explanation returned (or an honest error is displayed)", aiDone && (!!ai.text || !!ai.error), ai.error ? "provider error: " + ai.error : "");
-if (ai.text) check("AI text acknowledges partial coverage", !inv.trades_meta.is_partial || /partial|only|retrieved|cap/i.test(ai.text));
-// stale guard: start an AI call, then start a new investigation; old answer must not attach to the new one
-await ev("document.querySelector('#explainBtn').click()");
-await go("#/dashboard");
-await ev(`(() => { document.querySelector('[data-preset="24h"]').click(); document.querySelector('#mintInput').value = ${JSON.stringify(MINT)}; document.querySelector('#searchForm').requestSubmit(); })()`);
-await until("window.__understory.state.loading === false", 180000);
-await sleep(45000);
-const stale = await ev("({ forId: window.__understory.state.ai.forId, snap: window.__understory.state.inv?.snapshot_id, text: !!window.__understory.state.ai.text, loading: window.__understory.state.ai.loading })");
-check("delayed AI response is not attached to a different investigation", !stale.text && !stale.loading && stale.forId === null, JSON.stringify(stale));
 
 check("no console errors on desktop", consoleErrors.length === 0, consoleErrors.slice(0, 3).join(" | "));
 

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { LIMITS, buildAiContext, runInvestigation } from "../lib/investigate.js";
+import { LIMITS, runInvestigation } from "../lib/investigate.js";
 import { describeTradeCoverage, mergeTimeline, pageSlice, reportEvidence, summarizeLpCoverage, sumUsd } from "../public/core.js";
 import { MINT, OTHER, RANGE, T0, WSOL, fakeCg, httpError, lpRow, pool, snapshot, tradeRow } from "./fixtures.js";
 
@@ -363,22 +363,6 @@ test("23 timeline ordering, tie-breaking, de-duplication and pagination", () => 
   assert.equal(p1.items.length, 4); assert.equal(p1.hasMore, true);
   assert.equal(p2.items.length, 6); assert.equal(p2.hasMore, false);
   assert.deepEqual(p2.items.slice(0, 4), p1.items);                                // growing the page never skips or repeats
-});
-
-/* ================================ AI context ================================ */
-test("AI context carries period, observed window, coverage, errors and missing valuations", async () => {
-  const page = trades(4, { usd: null });
-  const inv = await run({ trades: [page, page.map(r => ({ ...r, id: r.id + "q" }))], lp: { PoolA: httpError(500, "lp err") } }, { limits: { tradeMaxPages: 1, tradePageSize: 4 } });
-  const ctx = buildAiContext(inv);
-  assert.deepEqual(ctx.requested_period, inv.period);
-  assert.equal(ctx.trade_retrieval.is_partial, true);
-  assert.match(ctx.trade_retrieval.coverage_text, /trade records retrieved before the API-call budget/);
-  assert.ok(ctx.trade_retrieval.observed.earliest);
-  assert.equal(ctx.trade_statistics_of_retrieved_records_only.sell_volume.status, "unavailable");
-  assert.equal(ctx.liquidity_pools[0].status, "query_failed");
-  assert.equal(ctx.liquidity_pools[0].error, "lp err");
-  assert.ok(ctx.findings.length && ctx.limitations.length);
-  assert.ok(JSON.stringify(ctx).length < 40000);                                   // compact: not a raw dump of thousands of trades
 });
 
 test("describeTradeCoverage uses actual values", () => {
