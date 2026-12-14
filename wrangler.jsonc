@@ -1,0 +1,14 @@
+{
+  // Understory frontend on Cloudflare Workers: static assets from public/, and a small Worker (worker/index.js) that forwards
+  // /api/health, /api/investigate and /api/token to the Node backend. No CoinGecko key is stored here.
+  // "name" must match your existing Worker, otherwise a new Worker is created.
+  "name": "understory",
+  "main": "worker/index.js",
+  "compatibility_date": "2026-12-01",
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "run_worker_first": ["/api/*"]
+  }
+  // Secret, set once and not stored in this file:  npx wrangler secret put BACKEND_URL
+}

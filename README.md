@@ -111,6 +111,25 @@ Keys are read only by the Node server. The browser never receives them, and the 
 
 **Is it safe for unrestricted public use?** No. With authentication on, the monthly reserve set and the limits above, the remaining exposure is bounded and documented: one daily cap per restart, never below the reserve. Without `CG_MONTHLY_RESERVE_CALLS` a restart resets the only effective protection, so do not expose the service publicly without it.
 
+### Frontend on Cloudflare Workers (optional)
+
+The investigation engine does **not** run on Cloudflare. It needs far more than a Workers Free invocation allows (10 ms of CPU time and 50 subrequests per invocation; measured offline in Node, a small investigation used about 100 ms of CPU and a dense one needed more than 50 CoinGecko requests), and its usage protection keeps state in one long-lived process. So the Node backend (`server.js`, for example on Render) keeps the CoinGecko key, the engine and the usage cap, and Cloudflare serves only the frontend:
+
+- `wrangler.jsonc` serves `public/` as static assets and runs `worker/index.js` first for `/api/*`.
+- The Worker forwards exactly three routes (`/api/health`, `/api/investigate`, `/api/token`; GET and HEAD only) to the backend. It forwards only the `Accept` and `Authorization` headers, never cookies, refuses anything else under `/api/`, never follows redirects, and takes the upstream origin only from configuration. It adds the same security headers as the backend (`lib/headers.js`) and holds no CoinGecko key.
+- An unreachable backend answers 502, a slow one 504 (after 75 s), and a missing or unsafe `BACKEND_URL` answers 503. The frontend itself still loads in every case.
+- If the backend has Basic authentication on, the browser's login prompt works through the Worker, because the challenge and the credentials are passed along. The static frontend itself is public.
+- The backend sees the Worker's address, not each visitor's, so its per-client rate limits collapse to one shared bucket. Its daily cap, monthly reserve and per-investigation budgets are unaffected.
+
+To deploy (after the backend is running and reachable over https):
+
+```powershell
+npx wrangler secret put BACKEND_URL     # paste the backend origin only, for example https://your-service.onrender.com
+npx wrangler deploy
+```
+
+`name` in `wrangler.jsonc` must match your existing Worker, or a new Worker is created. `wrangler` is run through `npx` and is not a project dependency. Check `/api/health` on the Worker's URL first, then run one small investigation.
+
 ## How CoinGecko API is used
 
 CoinGecko API data is the product's only evidence source. All requests are made server-side with the `x-cg-pro-api-key` header.
@@ -152,7 +171,7 @@ It has no wallet connection, program or payment features.
 ## Testing
 
 ```powershell
-npm test                                                   # 196 automated tests (node:test), no network or keys needed
+npm test                                                   # 211 automated tests (node:test), no network or keys needed
 node --env-file=.env scripts/live-check.mjs <mint> 24      # live CoinGecko check: mapped fields vs raw API response
 node --env-file=.env scripts/live-check.mjs 8eV23vBiARH2QEWmC2F1EQPV8An69FQCXQXBUdBu8fA1 --from=2026-12-09T02:45 --to=2026-12-09T03:00 --server-budget=20 --max-total-calls=25
 node scripts/browser-check.mjs                             # headless Edge/Chrome end-to-end + mobile layout check (server must be running)
@@ -175,6 +194,9 @@ lib/investigate.js      Pool/LP/trade retrieval, normalisation, statistics, payl
 lib/retrieval.js        Budgeted time-sliced trade retrieval engine (retry, Retry-After, coverage accounting, cursor-progress checks)
 lib/callbudget.js      Per-investigation total call budget and cancellation signal
 lib/supervise.js       Hard timeout, cancellation and slot release for one investigation
+lib/headers.js         Security headers and Content-Security-Policy, shared by the server and the Worker
+worker/index.js        Cloudflare Worker: serves the frontend, forwards /api/* to the backend
+wrangler.jsonc         Cloudflare Workers configuration (static assets + the Worker)
 lib/gate.js            Process-wide CoinGecko request-start gate
 lib/clientip.js       Client identification for rate limiting
 lib/usagecap.js       Daily reserve-and-settle accounting, hard send counter, monthly allowance check

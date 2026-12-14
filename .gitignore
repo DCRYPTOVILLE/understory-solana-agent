@@ -15,3 +15,5 @@ inv*.json
 /content/
 
 /backup/
+.wrangler/
+.dev.vars
