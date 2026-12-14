@@ -8,6 +8,7 @@ import { superviseWork } from "./lib/supervise.js";
 import { resolveClientIp } from "./lib/clientip.js";
 import { createUsageCap, UsageCapError } from "./lib/usagecap.js";
 import { loadBasicAuth, securityHeaders, installProcessGuards } from "./lib/security.js";
+import { createHeliusClient, createHeliusUsage, HELIUS_DEFAULTS } from "./lib/helius.js";
 
 // Hosts inject environment variables directly. Locally, load .env if it exists (never overrides real env vars).
 if (typeof process.loadEnvFile === "function") {
@@ -60,6 +61,18 @@ const USAGE = createUsageCap({
   fetchKey: () => cg("/key"),                       // goes through cg(): gated, counted by the hard counter, never assumed free
   log: message => console.log(message)
 });
+// ---- Helius (Meteora DLMM liquidity events, lib/helius.js). Its own gate, call budget and credit cap: independent of CoinGecko.
+// HELIUS_API_KEY stays on the server: it is sent in a request header and never appears in a URL, a log line or a response.
+// Without the key, Meteora DLMM pools stay "unsupported_dex" and nothing else changes.
+const HELIUS_KEY = (process.env.HELIUS_API_KEY || "").trim();
+const HELIUS_DAILY_CREDIT_CAP = envInt("HELIUS_DAILY_CREDIT_CAP", HELIUS_DEFAULTS.dailyCreditCap, 0, 1_000_000_000);
+const HELIUS = createHeliusClient({
+  apiKey: HELIUS_KEY,
+  gate: createRequestGate({ minGapMs: envInt("HELIUS_MIN_CALL_GAP_MS", HELIUS_DEFAULTS.minGapMs, 0, 5000) }),
+  usage: createHeliusUsage({ dailyCreditCap: HELIUS_DAILY_CREDIT_CAP }),
+  maxCallsPerInvestigation: envInt("HELIUS_MAX_CALLS", HELIUS_DEFAULTS.maxCallsPerInvestigation, 1, 200),
+  maxCreditsPerInvestigation: envInt("HELIUS_MAX_CREDITS", HELIUS_DEFAULTS.maxCreditsPerInvestigation, 1, 100000)
+});
 const TOKEN_LOOKUP_CALLS = 12;                      // ceiling of one /api/token request (3 requests plus retries)
 const MINT_PATTERN = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 const CSP_MODE = ["enforce", "report-only", "off"].includes(process.env.CSP_MODE) ? process.env.CSP_MODE : "enforce";
@@ -90,7 +103,7 @@ const CG_BASE = (process.env.COINGECKO_BASE_URL || "https://pro-api.coingecko.co
 
 function redact(text) {
   let out = String(text ?? "");
-  for (const secret of [CG_KEY]) {
+  for (const secret of [CG_KEY, HELIUS_KEY]) {
     if (secret && secret.length >= 8) out = out.split(secret).join("[redacted]");
   }
   return out;
@@ -720,7 +733,7 @@ const server = http.createServer(async (req, res) => {
           run: async signal => {
             const budget = createCallBudget({ cg, maxCalls: TRADE_LIMITS.maxCalls, signal, retry: CG_RETRY });
             const snapshot = await tokenSnapshot(address, budget);
-            return runInvestigation({ cg, snapshot, range, limits: TRADE_LIMITS, budget, signal });
+            return runInvestigation({ cg, snapshot, range, limits: TRADE_LIMITS, budget, signal, helius: HELIUS });
           }
         }));
       } catch (error) {
@@ -787,6 +800,9 @@ server.listen(PORT, () => {
     `Understory running at http://localhost:${PORT}`
   );
   console.log(`Usage protection: daily cap ${CG_DAILY_CALL_CAP > 0 ? CG_DAILY_CALL_CAP + " CoinGecko calls per UTC day (in memory: a restart resets it)" : "DISABLED"}; monthly reserve check ${CG_MONTHLY_RESERVE_CALLS > 0 ? "on, reserve " + CG_MONTHLY_RESERVE_CALLS + " calls" : "off"}; basic authentication ${BASIC_AUTH ? "on" : "off"}; CSP ${CSP_MODE}.`);
+  console.log(HELIUS.configured
+    ? `Helius: Meteora DLMM liquidity events enabled; daily cap ${HELIUS_DAILY_CREDIT_CAP > 0 ? HELIUS_DAILY_CREDIT_CAP + " credits per UTC day (in memory: a restart resets it)" : "DISABLED"}.`
+    : "Helius: HELIUS_API_KEY is not set; Meteora DLMM pools are reported as unsupported.");
   if (CG_DAILY_CALL_CAP > 0 && TRADE_LIMITS.maxCalls > CG_DAILY_CALL_CAP) {
     console.warn(`Configuration warning: INVESTIGATE_MAX_CALLS (${TRADE_LIMITS.maxCalls}) is above CG_DAILY_CALL_CAP (${CG_DAILY_CALL_CAP}); every investigation will be refused.`);
   }

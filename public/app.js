@@ -10,7 +10,7 @@ const UTM = "?utm_source=understory&utm_medium=referral";
 
 const state = {
   mint: "",
-  preset: "7d",
+  preset: "1h",
   from: "", to: "",            // datetime-local strings (UTC)
   inv: null, loading: false, error: null, step: 0, reqSeq: 0,
   lq: { kind: "all", pool: "all", win: "all", page: 1 },
@@ -107,13 +107,13 @@ const symOf = (sym, mintAddr) => sym ? esc(sym) : esc(short(mintAddr) || "?");
 function setPreset(p) {
   state.preset = p;
   if (p !== "custom") {
-    const days = p === "24h" ? 1 : p === "7d" ? 7 : 30;
+    const days = p === "1h" ? 1 / 24 : p === "24h" ? 1 : p === "7d" ? 7 : 30;
     const now = Date.now();
     state.to = toLocalInput(now);
     state.from = toLocalInput(now - days * DAY);
   }
 }
-setPreset("7d");
+setPreset("1h");
 
 function periodError() {
   const f = Date.parse(state.from + ":00Z"), t = Date.parse(state.to + ":00Z");
@@ -129,13 +129,13 @@ function periodControls() {
   return `<div class="period">
     <div class="field">Requested investigation period (UTC)
       <div class="seg" role="group" aria-label="Period presets">
-        ${["24h", "7d", "30d", "custom"].map(p => `<button type="button" data-preset="${p}" class="${state.preset === p ? "on" : ""}">${p === "custom" ? "Custom" : "Last " + p}</button>`).join("")}
+        ${["1h", "24h", "7d", "30d", "custom"].map(p => `<button type="button" data-preset="${p}" class="${state.preset === p ? "on" : ""}">${p === "custom" ? "Custom" : "Last " + p}</button>`).join("")}
       </div>
     </div>
     <label class="field">From<input type="datetime-local" id="pFrom" value="${esc(state.from)}" ${state.preset === "custom" ? "" : "disabled"}></label>
     <label class="field">To<input type="datetime-local" id="pTo" value="${esc(state.to)}" ${state.preset === "custom" ? "" : "disabled"}></label>
   </div>${err ? `<div class="note warn" style="margin-top:10px" role="alert">${esc(err)}</div>` : ""}
-  <p class="dim" style="font-size:12px;margin:8px 0 0">Trades are retrieved in parallel time slices inside a call, record and time budget. A busy token may not be covered end to end, and every page states exactly what was covered.</p>`;
+  <p class="dim" style="font-size:12px;margin:8px 0 0">Trades are retrieved in parallel time slices inside a call, record and time budget. Longer windows on high-volume tokens may return only partial coverage because of these retrieval limits, so start with a short window. Every page states exactly what was covered.</p>`;
 }
 
 function bindPeriod(root) {

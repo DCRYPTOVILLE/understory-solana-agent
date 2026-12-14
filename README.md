@@ -47,6 +47,10 @@ Open http://localhost:3000. Health check: http://localhost:3000/api/health.
 | Variable | Purpose |
 | --- | --- |
 | `COINGECKO_API_KEY` | CoinGecko API key. Used server-side only. |
+| `HELIUS_API_KEY` | Optional. Helius API key (a free key works). Enables Meteora DLMM liquidity events; without it DLMM pools stay "unsupported" and nothing else changes. Used server-side only: it is sent in a request header, never in a URL, a log line or a response. See *Meteora DLMM liquidity events (Helius)*. |
+| `HELIUS_DAILY_CREDIT_CAP` | Optional. Default 20000; `0` disables. Helius credits this process may use per UTC day. **Held in memory: a restart resets it.** The Free plan allows 1,000,000 credits per month. |
+| `HELIUS_MAX_CALLS`, `HELIUS_MAX_CREDITS` | Optional. Defaults 24 and 500. Per-investigation ceilings on Helius requests and credits (retries included). |
+| `HELIUS_MIN_CALL_GAP_MS` | Optional. Default 150. Process-wide gap between Helius request starts (the Free plan allows 10 requests per second). |
 | `PORT` | Optional. Default 3000. Hosting platforms set this; the server listens on it on all interfaces. |
 | `INVESTIGATE_BUDGET_MS` | Optional. Default 40000. Trade retrieval stops after this long and the dataset is marked partial, so a response lands before typical proxy timeouts. |
 | `INVESTIGATE_MAX_CALLS` | Optional. Default 300. **Per-investigation total** of CoinGecko calls that were actually sent, across token snapshot, trades and liquidity events, retries included (about 1 credit per call). A call that is cancelled while it waits in the request gate is not sent and is not counted. The total is returned as `provider_calls`. Very small values are allowed; see *Small call budgets* below. |
@@ -79,6 +83,19 @@ Keys are read only by the Node server. The browser never receives them, and the 
 - **Small call budgets:** trades and liquidity events run together and draw on the same ceiling. After the 3 snapshot calls, each is protected about half of the remaining calls while the other is still running (liquidity events are held back at most their need of 6 pages per pool). The trade share is handed back when trade retrieval ends, and the liquidity share is released pool by pool as queries finish, so unused calls flow to the other side. Trade retrieval waits for a held-back share instead of stopping. Examples: with `INVESTIGATE_MAX_CALLS=30` and 8 eligible pools, a dense window sends 3 snapshot, 8 liquidity (one page per pool) and 19 trade calls. With 9, only some pools get a liquidity query; the rest are labelled "not queried (application limit)", which is not evidence of absence. With 4, only 1 call remains after the snapshot and whichever side asks first uses it. Values below 3 cannot complete the token snapshot. Budgets this small always produce a partial retrieval.
 - **Cancellation:** the hard timeout aborts every in-flight request, retry wait and gate wait of that investigation. No provider call starts after cancellation. If the work still has not settled after `INVESTIGATE_ABORT_GRACE_MS`, the client receives HTTP 504 and the concurrency slot stays taken until the work really stops.
 - **Client identification:** the leftmost `X-Forwarded-For` entry is written by the client and is never used. Render's documentation does not state the header order or the number of proxies in front of a web service, so none is assumed. **On Render, until `TRUSTED_PROXY_HOPS` is verified, every client shares one rate-limit bucket (the proxy's address) and a log warning says so. Keep such a deployment restricted** (for example a private demo link or an access gate). To verify: deploy with `CLIENT_IP_DIAGNOSTICS=1`, send a request with a known forged `X-Forwarded-For: 1.2.3.4` from a known address, read the logged header, and count how many entries the platform appended after your forged one. `TRUST_PROXY` from earlier versions is ignored.
+
+### Meteora DLMM liquidity events (Helius)
+
+CoinGecko does not track liquidity events for Meteora DLMM pools (it answers HTTP 400). When `HELIUS_API_KEY` is set, Understory finds them in decoded Solana transactions from Helius Parsed Events instead (`lib/helius.js`, `lib/dlmmscan.js`, `lib/dlmm.js`).
+
+- **Pool identity.** A CoinGecko dex id of `meteora` is only a candidate. One `getMultipleAccounts` call confirms that each pool account is owned by the DLMM program `LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo`. Other owners are reported as unsupported with the owner address.
+- **Discovery.** `POST /v1/parsed-events/scan` filters server-side on the DLMM program and its add, remove and rebalance instructions for the pool, newest first, and returns the decoded transactions with token balances. Pages follow the `paginationToken` until the period is passed, the history ends, or a limit is reached (4 pages per pool, 6 pools, the call and credit ceilings above, the investigation time budget). The scan has no time filter, so a pool that stops early is marked incomplete with the oldest point actually scanned (`covered_from`).
+- **Classification (net flows, not instruction names).** Each token transfer into or out of the pool's reserve vaults is attributed to the nearest enclosing DLMM instruction of that pool. Vaults are the token accounts owned by the pool, which also covers one-sided instructions. **ADD** = liquidity instructions moved tokens only into the vaults. **REMOVE** = only out. **REBALANCE** = both in one transaction (the net is recorded; it is never counted as an addition or a removal). **ZERO_AMOUNT** = a liquidity instruction that moved nothing (bot calls). Without a liquidity instruction: **FEE_CLAIM**, **REWARD_CLAIM**, **SWAP**. A fee claim in the same transaction as a removal is reported separately and is not part of the removed amount.
+- **Verification.** For every vault, the transfers attributed to the instructions must equal the vault's post-minus-pre balance from the transaction metadata. If any vault disagrees (Token-2022 transfer fees, hidden transfers, mis-attribution) the transaction is `UNVERIFIED` and is never counted. Failed transactions are never counted.
+- **What the app shows.** Verified ADD and REMOVE appear as ordinary `LP_ADD` / `LP_REMOVE` events (same shape as the CoinGecko events) with the signature, block time, slot, pool, exact raw and decimal amounts of both tokens, the decoded instructions with their vault flows, and the vault check. Everything that was retrieved but not counted (rebalances, swaps, fee claims, zero-amount calls, unverified) is listed under `liquidity.dlmm.not_counted_as_liquidity` with its signature and reason.
+- **USD.** Never invented: DLMM events carry `usd_value: null` and `usd_value_status: "unavailable"`. USD totals of liquidity events therefore cover only events from other sources and are marked partial.
+- **Accounting.** Helius is metered apart from CoinGecko: `helius_usage` in the response (calls by kind, retries, 429s, credits charged as reported by the scan, credits estimated for RPC calls, ceilings) next to `provider_calls`. A separate request gate, per-investigation ceilings and a daily credit cap apply. Helius calls never use the CoinGecko call budget, gate or usage cap. A Helius failure leaves the CoinGecko results intact.
+- **Not covered.** Reward claims and swap-plus-liquidity ("zap") transactions are classified by the same rules but were not seen in the verification samples. A removal amount can include fees paid out with it. DLMM pools outside the first CoinGecko pool page are not found. Orca, Raydium and other DEXs remain unsupported.
 
 ### Usage protection (CoinGecko allowance)
 
@@ -159,7 +176,7 @@ It has no wallet connection, program or payment features.
 
 ## Data coverage and limitations
 
-- **Liquidity events** are available through this integration only for **PumpSwap** and **Meteora DAMM v2** pools, from May 2026 onwards. Pools on other DEXs are shown as unsupported. That is a coverage gap, not evidence that no liquidity was withdrawn.
+- **Liquidity events** are available through this integration for **PumpSwap** and **Meteora DAMM v2** pools (CoinGecko, from May 2026 onwards) and, when `HELIUS_API_KEY` is set, **Meteora DLMM** pools (Helius decoded transactions, verified against vault balances; no USD value). Pools on other DEXs are shown as unsupported. That is a coverage gap, not evidence that no liquidity was withdrawn.
 - Per-pool LP status is one of: unsupported DEX, not queried (application limit), not queried (pool does not contain the mint), query failed, queried with no events, queried with events, queried but incomplete. A supported DEX does not mean the pool was queried.
 - Pool discovery reads only the first page of pools returned by the provider. At most 8 supported pools are queried (highest reported liquidity first), up to 300 events each.
 - **Trades:** a request spans at most 30 days. Retrieval uses cursor pagination in **adaptive parallel time slices** (at most 5 at once) inside a budget of API calls, records and time. If every slice finishes, the dataset is **complete**. If a budget is reached or a slice fails, it is marked **partial** and every view states the measured coverage (percentage of the requested period, uncovered gaps, observed start and end, slices complete/partial/failed, why retrieval stopped). Statistics, seller shares and findings use every analysed record; only a bounded subset (the largest sellers' transactions, the largest trades and the newest trades) is sent to the browser, and the timeline says so. A run is reported as 100% only when it is complete; otherwise the figure is capped at 99.9% and the gap count is kept. Record accounting separates provider duplicates, our own slice-boundary re-fetches, malformed records and out-of-window records. Example from a live run: *10,920 trade records retrieved before the API-call budget of 40 calls was reached. 86.0% of the requested 3.0 hours period is covered.* Narrowing the period may improve coverage but does not guarantee complete retrieval.
@@ -171,7 +188,7 @@ It has no wallet connection, program or payment features.
 ## Testing
 
 ```powershell
-npm test                                                   # 211 automated tests (node:test), no network or keys needed
+npm test                                                   # 293 automated tests (node:test), no network or keys needed
 node --env-file=.env scripts/live-check.mjs <mint> 24      # live CoinGecko check: mapped fields vs raw API response
 node --env-file=.env scripts/live-check.mjs 8eV23vBiARH2QEWmC2F1EQPV8An69FQCXQXBUdBu8fA1 --from=2026-12-09T02:45 --to=2026-12-09T03:00 --server-budget=20 --max-total-calls=25
 node scripts/browser-check.mjs                             # headless Edge/Chrome end-to-end + mobile layout check (server must be running)
@@ -201,9 +218,12 @@ lib/gate.js            Process-wide CoinGecko request-start gate
 lib/clientip.js       Client identification for rate limiting
 lib/usagecap.js       Daily reserve-and-settle accounting, hard send counter, monthly allowance check
 lib/security.js       Basic authentication, security headers, process-level error handling
+lib/helius.js         Helius client: header-only key, own request gate, per-investigation and daily accounting
+lib/dlmmscan.js       Meteora DLMM pool verification (account owner) and paginated Helius scan
+lib/dlmm.js           Meteora DLMM transaction classification and vault-balance verification (pure functions)
 public/core.js          Pure helpers shared by server, browser and tests (timeline merge, USD sums, coverage text)
 public/index.html|app.js|styles.css   Frontend (no framework, no build step)
-tests/                  Automated tests and fixtures
+tests/                  Automated tests and fixtures (tests/fixtures/dlmm-real.json: real Meteora DLMM transactions from Helius)
 scripts/                Live and browser verification scripts
 ```
 
