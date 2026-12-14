@@ -188,7 +188,7 @@ It has no wallet connection, program or payment features.
 ## Testing
 
 ```powershell
-npm test                                                   # 303 automated tests (node:test), no network or keys needed
+npm test                                                   # 321 automated tests (node:test), no network or keys needed
 node --env-file=.env scripts/live-check.mjs <mint> 24      # live CoinGecko check: mapped fields vs raw API response
 node --env-file=.env scripts/live-check.mjs 8eV23vBiARH2QEWmC2F1EQPV8An69FQCXQXBUdBu8fA1 --from=2026-12-09T02:45 --to=2026-12-09T03:00 --server-budget=20 --max-total-calls=25
 node scripts/browser-check.mjs                             # headless Edge/Chrome end-to-end + mobile layout check (server must be running)

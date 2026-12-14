@@ -1,5 +1,5 @@
 /* Understory frontend. Talks only to this server's /api/* routes; no credentials live here. */
-import { LP_STATUS_LABEL, formatCoveragePercent, fmtDuration, mergeTimeline, pageSlice, reportEvidence, summarizeLpCoverage, userCoverageText, userLimitations, userText } from "/core.js";
+import { LP_STATUS_LABEL, formatCoveragePercent, fmtDuration, mergeTimeline, pageSlice, reportEvidence, summarizeLpCoverage, usedDlmm, userCoverageText, userInvestigation, userLimitations, userText } from "/core.js";
 
 const EXAMPLE_MINT = "So11111111111111111111111111111111111111112";
 const MINT_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
@@ -97,14 +97,17 @@ function pushRecent(inv) {
 }
 
 /* ---------- evidence-context helpers (all read server-computed fields) ---------- */
-const lpSummary = inv => inv.liquidity?.summary || summarizeLpCoverage(inv.liquidity?.coverage || []);
+const lpSummary = inv => {
+  const s = inv.liquidity?.summary || summarizeLpCoverage(inv.liquidity?.coverage || []);
+  return { ...s, text: userText(s.text, inv.trades_meta, { dlmm: usedDlmm(inv) }) };
+};
 const lpEvents = inv => inv.liquidity?.events || [];
 const lpCoverage = inv => inv.liquidity?.coverage || [];
 const tradeMeta = inv => inv.trades_meta || { status: "error", coverage_text: "Trade coverage unknown.", observed: {}, requested_period: inv.period };
 // User-facing wording (public/core.js). API-call, slice, credit and budget accounting stays in the investigation JSON only.
 const covText = inv => (inv.trades_meta ? userCoverageText(inv.trades_meta) : "Trade coverage unknown.");
-const uText = (inv, s) => userText(s, inv.trades_meta);
-const uLimits = inv => userLimitations(inv.limitations, inv.trades_meta);
+const uText = (inv, s) => userText(s, inv.trades_meta, { dlmm: usedDlmm(inv) });
+const uLimits = inv => userLimitations(inv.limitations, inv.trades_meta, { dlmm: usedDlmm(inv) });
 const symOf = (sym, mintAddr) => sym ? esc(sym) : esc(short(mintAddr) || "?");
 
 /* ---------- period ---------- */
@@ -139,7 +142,7 @@ function periodControls() {
     <label class="field">From<input type="datetime-local" id="pFrom" value="${esc(state.from)}" ${state.preset === "custom" ? "" : "disabled"}></label>
     <label class="field">To<input type="datetime-local" id="pTo" value="${esc(state.to)}" ${state.preset === "custom" ? "" : "disabled"}></label>
   </div>${err ? `<div class="note warn" style="margin-top:10px" role="alert">${esc(err)}</div>` : ""}
-  <p class="dim" style="font-size:12px;margin:8px 0 0">Trades are retrieved in parallel time slices inside a call, record and time budget. Longer windows on high-volume tokens may return only partial coverage because of these retrieval limits, so start with a short window. Every page states exactly what was covered.</p>`;
+  <p class="dim" style="font-size:12px;margin:8px 0 0">Trades are retrieved within fixed per-investigation retrieval limits. Longer windows on high-volume tokens may return only partial coverage because of these retrieval limits, so start with a short window. Every page states exactly what was covered.</p>`;
 }
 
 function bindPeriod(root) {
@@ -150,7 +153,7 @@ function bindPeriod(root) {
 }
 
 /* ---------- API ---------- */
-const STEPS = ["Looking up token and pools", "Checking liquidity-event coverage", "Retrieving liquidity events", "Retrieving swap trades (parallel time slices, budgeted)", "Calculating statistics"];
+const STEPS = ["Looking up token and pools", "Checking liquidity-event coverage", "Retrieving liquidity events", "Retrieving swap trades", "Calculating statistics"];
 
 async function investigate(mint) {
   mint = (mint || "").trim();
@@ -270,10 +273,10 @@ function viewDashboard() {
     <div class="panel">
       <h3>Supported data coverage</h3>
       <ul class="plain">
-        <li>Network: Solana, via CoinGecko API on-chain (GeckoTerminal) data.</li>
-        <li><b>Liquidity events:</b> PumpSwap and Meteora DAMM v2 pools only. All other DEX pools are marked <i>unavailable</i>.</li>
-        <li><b>Swap trades:</b> up to 30 days per request, retrieved in parallel time slices within a call, record and time budget. If a budget is reached the result is labelled partial and the uncovered parts are shown.</li>
-        <li>Liquidity-event history starts May 2026.</li>
+        <li>Network: Solana, via CoinGecko API on-chain (GeckoTerminal) data, and decoded Solana transactions (Helius) for Meteora DLMM.</li>
+        <li><b>Liquidity events:</b> PumpSwap, Meteora DAMM v2 and Meteora DLMM pools. All other DEX pools are marked <i>unavailable</i>.</li>
+        <li><b>Swap trades:</b> up to 30 days per request, retrieved within fixed retrieval limits. If a limit is reached the result is labelled partial and the uncovered parts are shown.</li>
+        <li>PumpSwap and Meteora DAMM v2 liquidity-event history starts May 2026.</li>
       </ul>
       <a href="#/methodology">Read the full methodology →</a>
       ${attrib("chain")}
@@ -285,7 +288,7 @@ function viewToken() {
   if (state.loading || !state.inv) return noInvestigation("Token details appear here once an investigation has run.");
   const inv = state.inv, t = inv.token || {}, p = inv.price || {};
   const pools = inv.pools || [];
-  const gapNotes = Object.entries(inv.data_gaps || {}).filter(([, v]) => v).map(([k, v]) => `${k}: ${v.message}`);
+  const gapNotes = Object.entries(inv.data_gaps || {}).filter(([, v]) => v).map(([k, v]) => `${k}: ${uText(inv, v.message)}`);
   const sum = lpSummary(inv);
   return `
   <div class="page-head"><div><div class="eyebrow">Token investigation</div>
@@ -592,18 +595,17 @@ function viewMethodology() {
   <div class="note warn"><b>Limitations are never hidden.</b> Missing coverage is shown as <i>unavailable</i>, not as zero.</div>
   <div class="grid g2">
     <div class="panel"><h3>Liquidity events</h3><ul class="plain">
-      <li>Endpoint: CoinGecko API <span class="mono">/onchain/networks/solana/pools/{pool}/liquidity_events</span>.</li>
-      <li>Documented support is limited to <b>PumpSwap</b> and <b>Meteora DAMM v2</b> pools.</li>
+      <li>Supported pools: <b>PumpSwap</b>, <b>Meteora DAMM v2</b> and <b>Meteora DLMM</b>.</li>
+      <li><b>PumpSwap and Meteora DAMM v2:</b> CoinGecko API <span class="mono">/onchain/networks/solana/pools/{pool}/liquidity_events</span>. Event history is documented from May 2026 onwards. Each event has two assets; the reported USD value is the combined value of both.</li>
+      <li><b>Meteora DLMM:</b> decoded Solana transactions from Helius Parsed Events, available when the deployment has Helius enabled. Each pool is confirmed on-chain to belong to the Meteora DLMM program. An addition or removal is counted only when the tokens moved by its liquidity instructions match the change in the pool's vault balances. Rebalances, fee claims, swaps and zero-amount calls are not counted as additions or removals. These events carry no USD value (shown as unavailable, never zero).</li>
       <li>Pools on any other DEX are <b>UNSUPPORTED</b>. This is not evidence that no liquidity was removed.</li>
       <li>Per-pool states: unsupported DEX · not queried (limit / mint mismatch) · query failed · queried with no events · queried with events · queried but incomplete. A supported DEX does not guarantee a pool was queried.</li>
-      <li>Pool discovery reads the first provider page. Up to 8 supported pools are queried (highest reported liquidity first), up to 300 events each. Pagination follows the provider cursor and stops early only if every record seen was newest-first and the page already reached before the period.</li>
-      <li>Event history is documented from May 2026 onwards.</li>
-      <li>Each event has two assets. The reported USD value is the combined value of both.</li></ul></div>
+      <li>Pool discovery reads the first provider page. Up to 8 PumpSwap / Meteora DAMM v2 pools and up to 6 Meteora DLMM pools are queried (highest reported liquidity first). A pool whose retrieval stops before the start of the period is marked incomplete, with the point it covers from.</li></ul></div>
     <div class="panel"><h3>Swap trades</h3><ul class="plain">
       <li>Endpoint: CoinGecko API <span class="mono">/onchain/networks/solana/tokens/{mint}/trades/range</span>, across all pools, requested with UNIX-second boundaries.</li>
       <li>A request may span at most <b>30 days</b>.</li>
-      <li>Each cursor chain returns records newest first. After a few pages the rest of the window is split into disjoint time slices sized from the observed trade density and retrieved in parallel (at most 5), with retries for 429/5xx that honour <span class="mono">Retry-After</span>.</li>
-      <li>Retrieval stops when the window is covered or a budget (API calls, records, time) is exhausted, or on an API error. Anything but full coverage marks the dataset <b>partial</b> and the app states the measured coverage and the uncovered gaps.</li>
+      <li>Records are retrieved newest first, in parallel parts of the requested window.</li>
+      <li>Retrieval stops when the window is covered, when a fixed retrieval limit is reached, or on a provider error. Anything but full coverage marks the dataset <b>partial</b>, and the app states the records retrieved, the share of the period covered, the observed time range and the uncovered gaps.</li>
       <li>Statistics, seller shares and findings use every analysed record. Only a bounded subset of records (the largest sellers' transactions, the largest trades and the newest trades) is sent to your browser.</li>
       <li>Records outside the requested period and duplicate ids are removed. Anomalous trades are excluded (include_anomalous=false).</li>
       <li>Direction: sell = investigated mint is sent; buy = it is received.</li>
@@ -619,12 +621,13 @@ function viewMethodology() {
       <li>No safety score, no recommendation, no wallet blacklist.</li>
       <li>Wallet addresses are transaction signers and do not prove ownership or relationships.</li>
       <li>Close timing of events is not causation.</li>
-      <li>Data is provider-reported and not independently verified on-chain.</li></ul></div>
+      <li>Data is provider-reported and not independently verified on-chain, except that Meteora DLMM amounts are reconciled with the pool's on-chain vault balances.</li></ul></div>
   </div>
   <div class="panel"><h3>Integration status</h3><div class="tbl-wrap"><table><tbody>
     <tr><td>Token lookup &amp; pool discovery</td><td>${tag("add", "LIVE")}</td><td class="muted">/api/investigate</td></tr>
-    <tr><td>Liquidity events</td><td>${tag("add", "LIVE")}</td><td class="muted">PumpSwap, Meteora DAMM v2 only</td></tr>
-    <tr><td>Token trades</td><td>${tag("add", "LIVE")}</td><td class="muted">30-day window, budgeted parallel slices, bounded browser payload</td></tr>
+    <tr><td>Liquidity events</td><td>${tag("add", "LIVE")}</td><td class="muted">PumpSwap, Meteora DAMM v2 (CoinGecko)</td></tr>
+    <tr><td>Meteora DLMM liquidity events</td><td>${tag("add", "LIVE")}</td><td class="muted">decoded Solana transactions via Helius, verified against vault balances; no USD value</td></tr>
+    <tr><td>Token trades</td><td>${tag("add", "LIVE")}</td><td class="muted">30-day window, fixed retrieval limits, bounded browser payload</td></tr>
     <tr><td>Unsupported-DEX LP events</td><td>${tag("na", "UNAVAILABLE")}</td><td class="muted">awaiting a data source</td></tr>
     <tr><td>Wallet relationship / funding analysis</td><td>${tag("na", "NOT IMPLEMENTED")}</td><td class="muted">no coordination claims are made</td></tr>
   </tbody></table></div>${attrib("chain")}</div>`;
@@ -682,6 +685,7 @@ function bind(root) {
   const dj = $("#dlJson", root); if (dj) dj.onclick = downloadJson;
 }
 
+/** The downloaded JSON: the whole investigation in user terms (userInvestigation drops the internal request accounting). */
 function exportPayload(inv) {
   return {
     export_meta: {
@@ -690,7 +694,7 @@ function exportPayload(inv) {
       notes: "trades_meta.requested_period is what the user asked for; trades_meta.observed is what the retrieved records actually cover. Statistics describe every analysed record (payload.records_analysed); the trades array holds only the records returned to the browser (payload.records_returned). trades_meta.coverage states which parts of the requested period were actually retrieved. Missing USD values are counted, never treated as zero.",
       attribution: "On-chain data provided by GeckoTerminal (https://www.geckoterminal.com). Powered by CoinGecko API (https://www.coingecko.com/en/api/)."
     },
-    ...inv
+    ...userInvestigation(inv)
   };
 }
 function downloadJson() {

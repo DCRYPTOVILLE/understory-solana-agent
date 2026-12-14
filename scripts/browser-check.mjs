@@ -141,7 +141,8 @@ check("copied report keeps coverage limits", reportCopy.includes("Trade coverage
 await ev("document.querySelector('#copyReport').click()"); await sleep(400);
 check("copy report gives feedback", await ev("document.querySelector('#toast').textContent.length > 0"));
 const exp = await ev("(() => { const e = window.__understory.exportPayload(window.__understory.state.inv); return { keys: Object.keys(e), hasSnap: 'snapshot_id' in e, meta: Object.keys(e.trades_meta), str: JSON.stringify(e).length, leak: /api[_-]?key|x-cg-pro|authorization|bearer/i.test(JSON.stringify(e)) }; })()");
-check("JSON export has period, observed window, retrieval status, LP coverage, findings, limitations", ["period", "trades_meta", "liquidity", "stats", "findings", "limitations", "export_meta", "payload"].every(k => exp.keys.includes(k)) && ["requested_period", "observed", "status", "is_partial", "anomalous", "coverage", "retrieval"].every(k => exp.meta.includes(k)));
+check("JSON export has period, observed window, coverage status, LP coverage, findings, limitations", ["period", "trades_meta", "liquidity", "stats", "findings", "limitations", "export_meta", "payload"].every(k => exp.keys.includes(k)) && ["requested_period", "observed", "status", "is_partial", "anomalous", "coverage"].every(k => exp.meta.includes(k)));
+check("JSON export has no internal request accounting", !exp.keys.includes("provider_calls") && !exp.keys.includes("helius_usage") && !exp.meta.includes("retrieval"));
 check("JSON export has no credentials or snapshot id", !exp.leak && !exp.hasSnap);
 await shot("05-report.png");
 

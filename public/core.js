@@ -164,7 +164,9 @@ const LIMIT_PHRASES = [
   [/ \(page, call, credit or time limit\)/g, " (an application limit)"],
   [/Retrieval is budgeted \([^)]*\); when a budget is reached/g, "Retrieval runs within fixed per-investigation limits; when a limit is reached"],
   [/\d+ time slice\(s\) stopped because the provider's pagination made no progress \(repeated cursor or empty page with a cursor\)\./g,
-    "Part of the period stopped early because the provider's pagination made no progress."]
+    "Part of the period stopped early because the provider's pagination made no progress."],
+  [/Coverage is never credited to a partly retrieved slice whose order was violated\./g, "Coverage is not claimed for the affected parts of the period."],
+  [/Coverage is not claimed for the slices involved\./g, "Coverage is not claimed for the affected parts of the period."]
 ];
 
 /** Coverage of the trade dataset in user terms: no API-call, slice or budget counts. */
@@ -198,17 +200,67 @@ export function userCoverageText(meta) {
   return `${n} trade records retrieved. Retrieval stopped${why} before the whole period was covered; the records cover ${dur}${span ? ` (${span})` : ""} of the requested ${reqDur} period. Statistics describe only these records.`;
 }
 
-/** Server text (findings, errors, limitations) for display: the coverage sentence and budget phrases in user terms. */
-export function userText(text, meta = null) {
+// When the investigation queried Meteora DLMM pools (Helius), the server's fixed DEX list understates coverage.
+const DLMM_PHRASES = [
+  [/limited to PumpSwap, Meteora DAMM v2 pools on Solana/g, "limited to PumpSwap and Meteora DAMM v2 pools (CoinGecko) and Meteora DLMM pools (decoded Solana transactions via Helius) on Solana"],
+  [/\(PumpSwap, Meteora DAMM v2\)/g, "(PumpSwap, Meteora DAMM v2, Meteora DLMM)"]
+];
+
+/** Did this investigation use the Meteora DLMM source? (The browser only needs to know that, never the usage figures.) */
+export const usedDlmm = inv => Boolean(inv?.liquidity?.dlmm);
+
+/**
+ * Server text (findings, errors, limitations, LP summary) for display: the coverage sentence and budget phrases in user
+ * terms. `opts.dlmm` adds Meteora DLMM to the supported-DEX wording when that source was used.
+ */
+export function userText(text, meta = null, opts = {}) {
   let s = String(text ?? "");
   if (meta?.coverage_text && s.includes(meta.coverage_text)) s = s.split(meta.coverage_text).join(userCoverageText(meta));
   for (const [re, to] of LIMIT_PHRASES) s = s.replace(re, to);
+  if (opts.dlmm) for (const [re, to] of DLMM_PHRASES) s = s.replace(re, to);
   return s;
 }
 
 /** Limitations for display: the retrieval-accounting line is left out; every other disclosure is kept, in user terms. */
-export function userLimitations(list = [], meta = null) {
-  return (list || []).filter(l => !/^Retrieval used \d+ API call/.test(String(l))).map(l => userText(l, meta));
+export function userLimitations(list = [], meta = null, opts = {}) {
+  return (list || []).filter(l => !/^Retrieval used \d+ API call/.test(String(l))).map(l => userText(l, meta, opts));
+}
+
+/**
+ * The investigation as a user downloads it: every record, statistic, coverage measurement, finding and disclosure, without
+ * the internal request accounting (API calls, retries, slices, budgets, credits, stop reasons). The full object stays in the
+ * /api/investigate response for debugging. The input is not modified.
+ */
+export function userInvestigation(inv) {
+  if (!inv || typeof inv !== "object") return inv;
+  const meta = inv.trades_meta || null;
+  const opts = { dlmm: usedDlmm(inv) };
+  const out = JSON.parse(JSON.stringify(inv));
+  delete out.provider_calls;
+  delete out.helius_usage;
+  if (out.trades_meta) {
+    const tm = out.trades_meta;
+    tm.coverage_text = userCoverageText(meta);
+    for (const k of ["retrieval", "stop_reason", "partial_reasons", "cap", "pages", "page_size", "ordering"]) delete tm[k];
+    if (tm.error?.message) tm.error = { ...tm.error, message: userText(tm.error.message, null, opts) };
+  }
+  if (out.stats && typeof out.stats.coverage_text === "string") out.stats.coverage_text = userCoverageText(meta);
+  out.findings = (inv.findings || []).map(f => ({ ...f, text: userText(f.text, meta, opts) }));
+  out.limitations = userLimitations(inv.limitations, meta, opts);
+  if (out.liquidity) {
+    if (out.liquidity.summary?.text) out.liquidity.summary.text = userText(out.liquidity.summary.text, meta, opts);
+    out.liquidity.coverage = (out.liquidity.coverage || []).map(c => {
+      const r = { ...c };
+      if (r.error?.message) r.error = { ...r.error, message: userText(r.error.message, meta, opts) };
+      if (r.dlmm) { r.dlmm = { ...r.dlmm }; for (const k of ["credits_charged", "scanned_transactions", "stop_reason"]) delete r.dlmm[k]; }
+      return r;
+    });
+  }
+  if (out.data_gaps) {
+    for (const [k, v] of Object.entries(out.data_gaps)) if (v?.message) out.data_gaps[k] = { ...v, message: userText(v.message, null, opts) };
+  }
+  if (out.pool_discovery?.error?.message) out.pool_discovery.error = { ...out.pool_discovery.error, message: userText(out.pool_discovery.error.message, null, opts) };
+  return out;
 }
 
 /** Human-readable statement of what the trade dataset actually covers. */

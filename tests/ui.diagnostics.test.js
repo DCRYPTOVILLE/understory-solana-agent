@@ -126,8 +126,9 @@ test("app.js: pages no longer render API-call, slice, provider-call or credit ac
   assert.match(app, /Statistics from \$\{s\.trade_count\.toLocaleString\(\)\} retrieved records/, "record count statement kept");
 });
 
-test("the JSON export still contains the full investigation (internal diagnostics are not stripped)", () => {
+test("the JSON download is the user version of the investigation; the in-memory result keeps the full diagnostics", () => {
   assert.match(app, /JSON\.stringify\(exportPayload\(state\.inv\)/, "the download serialises exportPayload(state.inv)");
   const body = app.slice(app.indexOf("function exportPayload"), app.indexOf("\n}\n", app.indexOf("function exportPayload")));
-  assert.match(body, /\n\s*\.\.\.inv\n/, "exportPayload spreads the whole investigation, including provider_calls and trades_meta.retrieval");
+  assert.match(body, /\n\s*\.\.\.userInvestigation\(inv\)\n/, "exportPayload spreads userInvestigation(inv), which leaves out the request accounting");
+  // The rendered download itself is checked in tests/ui.pages.test.js.
 });
