@@ -2,7 +2,9 @@
   // Understory frontend on Cloudflare Workers: static assets from public/, and a small Worker (worker/index.js) that forwards
   // /api/health, /api/investigate and /api/token to the Node backend. No CoinGecko key is stored here.
   // "name" must match your existing Worker, otherwise a new Worker is created.
-  "name": "understory",
+  "name": "understory-solana-agent",
+  // BACKEND_URL is a plain-text variable set in the Cloudflare dashboard. keep_vars stops a deploy from removing it.
+  "keep_vars": true,
   "main": "worker/index.js",
   "compatibility_date": "2026-12-01",
   "assets": {
