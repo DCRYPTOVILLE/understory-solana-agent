@@ -90,7 +90,7 @@ for (const r of routes.slice(1)) {
 
 // sells page
 await go("#/sells");
-check("sell-flow page shows retrieval accounting (calls, slices, analysed vs returned)", await ev("(() => { const t = document.querySelector('#main').innerText; return t.includes('Retrieval:') && /slices:/.test(t) && /analysed/.test(t) && /stopped:/.test(t); })()"));
+check("sell-flow page shows no internal API-call, slice or budget accounting", await ev("(() => { const t = document.querySelector('#main').innerText; return !t.includes('Retrieval:') && !/slices:|API calls? in|provider calls|not started|stopped:|API-call budget/i.test(t) && /analysed/.test(t); })()"));
 check("sell-flow page states measured coverage of the requested period", await ev("/% of the requested .* period is covered|full requested .* period is covered/.test(document.querySelector('#main').innerText)"));
 if (inv.trades_meta.is_partial) {
   check("sell-flow page shows partial warning with real numbers", await ev(`(() => { const t = document.querySelector('#main').innerText; return t.includes('Partial trade data') && t.includes('Statistics from') && t.includes('retrieved records'); })()`));

@@ -147,6 +147,70 @@ export function formatCoveragePercent(fraction, fullyCovered) {
   return `${(Math.floor(p * 10) / 10).toFixed(1)}%`;
 }
 
+/* ------------------------------------------------------------------------------------------------------------------
+ * User-facing wording (browser only). The investigation result keeps its full operational detail (API calls, retries,
+ * time slices, budgets, credits) in trades_meta.retrieval, provider_calls and helius_usage for debugging and the JSON
+ * export. The pages show data coverage instead: records retrieved, share of the period covered, observed span and gaps.
+ * Nothing here changes what is reported as covered or partial.
+ * ---------------------------------------------------------------------------------------------------------------- */
+
+const LIMIT_PHRASES = [
+  [/retrieval budget reached: \w+/g, "a retrieval limit was reached"],
+  [/Not queried: the per-investigation provider-call budget was exhausted\./g, "Not queried: an application limit was reached."],
+  [/The Helius (?:call|credit) budget of this investigation was reached\./g, "An application limit was reached."],
+  [/The daily Helius credit cap of this server was reached\./g, "A daily application limit was reached."],
+  [/The investigation time budget was reached\./g, "The investigation time limit was reached."],
+  [/Stopped after \d+ scan pages \(page limit\);/g, "Stopped at an application limit;"],
+  [/ \(page, call, credit or time limit\)/g, " (an application limit)"],
+  [/Retrieval is budgeted \([^)]*\); when a budget is reached/g, "Retrieval runs within fixed per-investigation limits; when a limit is reached"],
+  [/\d+ time slice\(s\) stopped because the provider's pagination made no progress \(repeated cursor or empty page with a cursor\)\./g,
+    "Part of the period stopped early because the provider's pagination made no progress."]
+];
+
+/** Coverage of the trade dataset in user terms: no API-call, slice or budget counts. */
+export function userCoverageText(meta) {
+  if (!meta) return "Trade coverage unknown.";
+  const req = meta.requested_period;
+  const reqDur = req ? fmtDuration(Date.parse(req.to) - Date.parse(req.from)) : "the requested";
+  const n = (meta.in_period_count ?? 0).toLocaleString("en-US");
+  const obs = meta.observed;
+  const span = obs?.earliest ? `${fmtIso(obs.earliest)} to ${fmtIso(obs.latest)}` : null;
+  const c = meta.coverage;
+  // Never claim completeness unless the coverage record itself says fully covered.
+  const status = meta.status === "complete" && c && !c.fully_covered ? "partial_error" : meta.status;
+  if (status === "complete") return `${n} trade records retrieved; the full requested ${reqDur} period is covered.`;
+  if (status === "empty") return `No trade records were returned for the requested ${reqDur} period.`;
+  if (status === "error") {
+    const msg = meta.error?.message ? userText(meta.error.message) : "";
+    return `Trade retrieval failed and no records were retrieved${msg ? ` (${msg})` : ""}.`;
+  }
+  if (!String(status || "").startsWith("partial_")) return "Trade coverage unknown.";
+  const why = status === "partial_error"
+    ? (meta.stop_reason === "provider_bounds_violation" ? ", because the provider returned records outside the requested bounds" : " because of a provider error")
+    : " at a retrieval limit";
+  if (c) {
+    const pct = formatCoveragePercent(c.fraction, c.fully_covered);
+    const gaps = c.gap_count ? `${c.gap_count} uncovered gap${c.gap_count === 1 ? "" : "s"}` : "part of the period not retrieved";
+    return `${n} trade records retrieved. Retrieval stopped${why} before the whole period was covered: ${pct} of the requested ${reqDur} period is covered (${fmtDuration(c.covered_seconds * 1000)}), with ${gaps}. ` +
+      (span ? `Observed records span ${span}. ` : "") + "Statistics describe only the retrieved records.";
+  }
+  const dur = obs?.earliest ? fmtDuration(Date.parse(obs.latest) - Date.parse(obs.earliest)) : "an unknown duration";
+  return `${n} trade records retrieved. Retrieval stopped${why} before the whole period was covered; the records cover ${dur}${span ? ` (${span})` : ""} of the requested ${reqDur} period. Statistics describe only these records.`;
+}
+
+/** Server text (findings, errors, limitations) for display: the coverage sentence and budget phrases in user terms. */
+export function userText(text, meta = null) {
+  let s = String(text ?? "");
+  if (meta?.coverage_text && s.includes(meta.coverage_text)) s = s.split(meta.coverage_text).join(userCoverageText(meta));
+  for (const [re, to] of LIMIT_PHRASES) s = s.replace(re, to);
+  return s;
+}
+
+/** Limitations for display: the retrieval-accounting line is left out; every other disclosure is kept, in user terms. */
+export function userLimitations(list = [], meta = null) {
+  return (list || []).filter(l => !/^Retrieval used \d+ API call/.test(String(l))).map(l => userText(l, meta));
+}
+
 /** Human-readable statement of what the trade dataset actually covers. */
 export function describeTradeCoverage(meta) {
   if (!meta) return "Trade coverage unknown.";

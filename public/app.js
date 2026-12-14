@@ -1,5 +1,5 @@
 /* Understory frontend. Talks only to this server's /api/* routes; no credentials live here. */
-import { LP_STATUS_LABEL, formatCoveragePercent, fmtDuration, mergeTimeline, pageSlice, reportEvidence, summarizeLpCoverage } from "/core.js";
+import { LP_STATUS_LABEL, formatCoveragePercent, fmtDuration, mergeTimeline, pageSlice, reportEvidence, summarizeLpCoverage, userCoverageText, userLimitations, userText } from "/core.js";
 
 const EXAMPLE_MINT = "So11111111111111111111111111111111111111112";
 const MINT_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
@@ -101,6 +101,10 @@ const lpSummary = inv => inv.liquidity?.summary || summarizeLpCoverage(inv.liqui
 const lpEvents = inv => inv.liquidity?.events || [];
 const lpCoverage = inv => inv.liquidity?.coverage || [];
 const tradeMeta = inv => inv.trades_meta || { status: "error", coverage_text: "Trade coverage unknown.", observed: {}, requested_period: inv.period };
+// User-facing wording (public/core.js). API-call, slice, credit and budget accounting stays in the investigation JSON only.
+const covText = inv => (inv.trades_meta ? userCoverageText(inv.trades_meta) : "Trade coverage unknown.");
+const uText = (inv, s) => userText(s, inv.trades_meta);
+const uLimits = inv => userLimitations(inv.limitations, inv.trades_meta);
 const symOf = (sym, mintAddr) => sym ? esc(sym) : esc(short(mintAddr) || "?");
 
 /* ---------- period ---------- */
@@ -189,29 +193,13 @@ function updateSteps() {
 }
 
 /** Requested period + what trade data really covers. Shown on every investigation view. */
-/** One line of retrieval accounting: calls, slices, records analysed vs returned, why retrieval stopped. */
-function retrievalLine(inv) {
-  const r = inv.trades_meta?.retrieval, p = inv.payload;
-  if (!r) return "";
-  const sl = r.slices || {};
-  const reason = { complete: "the whole period was covered", time_budget: "time budget reached or cancelled", provider_bounds_violation: "provider returned records outside the requested slice", call_budget: "API-call budget reached", record_budget: "record cap reached", slice_errors: "API errors on some slices", error: "API error", incomplete: "retrieval incomplete" }[r.stop_reason] || r.stop_reason;
-  const bits = [
-    `${r.calls} API call${r.calls === 1 ? "" : "s"} in ${(r.elapsed_ms / 1000).toFixed(1)} s${r.retries ? ` (${r.retries} retried${r.rate_limited ? `, ${r.rate_limited} rate-limited` : ""})` : ""}`,
-    `slices: ${sl.total} (${sl.completed} complete, ${sl.split} split, ${sl.partial} partial, ${sl.failed} failed, ${sl.not_started} not started)`,
-    p ? `records: ${p.records_analysed.toLocaleString()} analysed, ${p.records_returned.toLocaleString()} returned to this browser` : null,
-    inv.provider_calls ? `provider calls (all endpoints, retries included): ${inv.provider_calls?.total ?? r.calls} of ${inv.provider_calls?.max_calls ?? "?"} allowed` : null,
-    `stopped: ${reason}`
-  ].filter(Boolean);
-  return `<br><span class="dim">Retrieval: ${esc(bits.join(" · "))}.</span>`;
-}
 function periodBanner(inv) {
   const tm = tradeMeta(inv);
   const cls = tm.is_partial || tm.status === "error" ? "warn" : "";
   return `<div class="note ${cls}">
     <b>Requested period:</b> <span class="mono">${esc(fmtTsPlain(inv.period?.from))}</span> → <span class="mono">${esc(fmtTsPlain(inv.period?.to))}</span> (UTC)<br>
-    <b>${tm.is_partial ? "Partial trade data. " : "Trade coverage. "}</b>${esc(tm.coverage_text)}
+    <b>${tm.is_partial ? "Partial trade data. " : "Trade coverage. "}</b>${esc(covText(inv))}
     ${tm.is_partial ? `<br><span class="dim">Narrowing the period may improve coverage but does not guarantee complete retrieval.</span>` : ""}
-    ${retrievalLine(inv)}
   </div>`;
 }
 function inWindow(iso, win, inv) {
@@ -399,7 +387,7 @@ function viewLiquidity() {
   <div style="margin-bottom:14px">${attrib("chain")}</div>
   <div class="panel flush"><div class="panel-head"><h3 style="margin:0">Pool coverage</h3>${tag("calc", "CALC")}</div>
     ${cov.length ? `<div class="tbl-wrap"><table><thead><tr><th>Pool</th><th>DEX</th><th>DEX supported</th><th>Status</th><th>Mint role</th><th class="num">Events</th><th>Covers from</th><th>Detail</th></tr></thead><tbody>
-    ${cov.map(c => `<tr><td>${addr(c.pool_address)}</td><td class="mono">${esc(c.dex || "—")}</td><td>${c.dex_supported ? "yes" : "no"}</td><td>${lpStatusTag(c.status)}</td><td>${esc(c.investigated_role || "unknown")}</td><td class="num">${isNum(c.events_in_period) ? c.events_in_period : NA}</td><td class="mono">${c.covered_from ? esc(fmtTsPlain(c.covered_from)) : NA}</td><td class="muted" style="white-space:normal">${esc(c.error?.message || LP_STATUS_LABEL[c.status] || "")}${c.truncated ? " · truncated" : ""}</td></tr>`).join("")}
+    ${cov.map(c => `<tr><td>${addr(c.pool_address)}</td><td class="mono">${esc(c.dex || "—")}</td><td>${c.dex_supported ? "yes" : "no"}</td><td>${lpStatusTag(c.status)}</td><td>${esc(c.investigated_role || "unknown")}</td><td class="num">${isNum(c.events_in_period) ? c.events_in_period : NA}</td><td class="mono">${c.covered_from ? esc(fmtTsPlain(c.covered_from)) : NA}</td><td class="muted" style="white-space:normal">${esc(c.error?.message ? uText(inv, c.error.message) : LP_STATUS_LABEL[c.status] || "")}${c.truncated ? " · truncated" : ""}</td></tr>`).join("")}
     </tbody></table></div>` : `<div class="empty">No pools were returned for this token.</div>`}
   </div>
   <div class="panel flush">
@@ -452,7 +440,7 @@ function sizeChart(bins) {
 function viewSells() {
   if (state.loading || !state.inv) return noInvestigation("Sell-flow analysis appears here once an investigation has run.");
   const inv = state.inv, s = inv.stats, tm = tradeMeta(inv);
-  if (!s) return `${periodBanner(inv)}<div class="note err" role="alert"><b>Trade data unavailable.</b> ${esc(tm.error?.message || "No trade data was returned.")}</div>`;
+  if (!s) return `${periodBanner(inv)}<div class="note err" role="alert"><b>Trade data unavailable.</b> ${esc(tm.error?.message ? uText(inv, tm.error.message) : "No trade data was returned.")}</div>`;
   const sc = s.seller_concentration || {};
   const ls = sc.largest_seller;
   const pools = (inv.pools || []).filter(p => isNum(p.sells_24h) || isNum(p.buys_24h));
@@ -534,23 +522,21 @@ function reportText(inv) {
   L.push("UNDERSTORY INVESTIGATION REPORT",
     `Token: ${inv.token?.name || "unavailable"} (${inv.token?.symbol || "unavailable"})`, `Mint: ${inv.mint}`, "Network: Solana",
     `Requested period (UTC): ${inv.period?.from} to ${inv.period?.to}`,
-    `Trade coverage: ${tm.coverage_text}`,
-    tm.retrieval ? `Trade retrieval: ${tm.retrieval.calls} API calls, slices ${tm.retrieval.slices.total} (${tm.retrieval.slices.completed} complete, ${tm.retrieval.slices.partial} partial, ${tm.retrieval.slices.failed} failed, ${tm.retrieval.slices.not_started} not started), stopped: ${tm.retrieval.stop_reason}` : null,
+    `Trade coverage: ${covText(inv)}`,
     inv.payload ? `Records: ${inv.payload.records_analysed} analysed, ${inv.payload.records_returned} returned to the browser${inv.payload.bounded ? ` (${inv.payload.bound_rule}); statistics use all analysed records` : ""}` : null,
-    tm.coverage ? `Coverage: ${formatCoveragePercent(tm.coverage.fraction, tm.coverage.fully_covered)} of the requested period; fully covered: ${tm.coverage.fully_covered ? "yes" : "no"}; uncovered gaps: ${tm.coverage.gap_count}; status: ${tm.status}` : null,
-    inv.provider_calls ? `Provider calls (snapshot + trades + liquidity, retries included): ${inv.provider_calls.total} of ${inv.provider_calls.max_calls}; by kind ${JSON.stringify(inv.provider_calls.by_kind)}` : null,
+    tm.coverage ? `Coverage: ${formatCoveragePercent(tm.coverage.fraction, tm.coverage.fully_covered)} of the requested period; fully covered: ${tm.coverage.fully_covered ? "yes" : "no"}; uncovered gaps: ${tm.coverage.gap_count}` : null,
     `Liquidity coverage: ${sum.text}`,
     `Generated: ${inv.generated_at}`, "");
   L.push("LIQUIDITY POOL STATUS");
-  lpCoverage(inv).forEach(c => L.push(`- ${c.pool_address} [${c.dex || "?"}] ${LP_STATUS_LABEL[c.status] || c.status}${isNum(c.events_in_period) ? ` (${c.events_in_period} events)` : ""}${c.error ? ` - ${c.error.message}` : ""}`));
+  lpCoverage(inv).forEach(c => L.push(`- ${c.pool_address} [${c.dex || "?"}] ${LP_STATUS_LABEL[c.status] || c.status}${isNum(c.events_in_period) ? ` (${c.events_in_period} events)` : ""}${c.error ? ` - ${uText(inv, c.error.message)}` : ""}`));
   if (s) {
     L.push("", `TRADE STATISTICS (${tm.is_partial ? "PARTIAL: retrieved records only" : "retrieved records"})`,
       `- Buys ${s.buy_count}, sells ${s.sell_count}; distinct buyers ${s.distinct_buyers}, distinct sellers ${s.distinct_sellers}`,
       `- Buy volume USD: ${plainText(fmtVal(s.buy_volume))} (${s.buy_volume.valued}/${s.buy_volume.total} valued)`,
       `- Sell volume USD: ${plainText(fmtVal(s.sell_volume))} (${s.sell_volume.valued}/${s.sell_volume.total} valued)`);
   }
-  L.push("", "FINDINGS"); (inv.findings || []).forEach(f => L.push(`- [${f.kind}] ${f.text}`));
-  L.push("", "DATA LIMITATIONS"); (inv.limitations || []).forEach(x => L.push(`- ${x}`));
+  L.push("", "FINDINGS"); (inv.findings || []).forEach(f => L.push(`- [${f.kind}] ${uText(inv, f.text)}`));
+  L.push("", "DATA LIMITATIONS"); uLimits(inv).forEach(x => L.push(`- ${x}`));
   L.push("", "On-chain data provided by GeckoTerminal (https://www.geckoterminal.com). Powered by CoinGecko API (https://www.coingecko.com/en/api/).");
   return L.join("\n");
 }
@@ -575,7 +561,7 @@ function viewReport() {
   <div class="panel report-sec"><h3>1 · Investigation overview</h3>
     <div class="kv"><dt>Token</dt><dd>${esc(inv.token?.name || "unavailable")} ${inv.token?.symbol ? `(${esc(inv.token.symbol)})` : ""}</dd><dt>Mint</dt><dd>${addr(inv.mint, "token")} <span class="mono dim">${esc(inv.mint)}</span></dd><dt>Network</dt><dd>Solana</dd><dt>Requested period</dt><dd class="mono">${esc(fmtTsPlain(inv.period?.from))} → ${esc(fmtTsPlain(inv.period?.to))}</dd><dt>Trade interval observed</dt><dd class="mono">${tm.observed?.earliest ? esc(fmtTsPlain(tm.observed.earliest) + " → " + fmtTsPlain(tm.observed.latest)) : "none"}</dd><dt>Pools returned</dt><dd>${(inv.pools || []).length} (first provider page)</dd><dt>Generated</dt><dd class="mono">${esc(fmtTsPlain(inv.generated_at))}</dd></div></div>
   <div class="panel report-sec"><h3>2 · Findings</h3>
-    ${(inv.findings || []).map(f => `<div class="finding">${kindTag(f.kind)}<div>${esc(f.text)}</div></div>`).join("")}</div>
+    ${(inv.findings || []).map(f => `<div class="finding">${kindTag(f.kind)}<div>${esc(uText(inv, f.text))}</div></div>`).join("")}</div>
   <div class="panel report-sec"><h3>3 · Liquidity activity</h3>
     <p class="muted">${esc(sum.text)}</p>
     <p>Removals: ${sum.queried ? `<b>${removes.length}</b> (combined value ${sumVal(removes)})` : NA} · Additions: ${sum.queried ? `<b>${adds.length}</b> (combined value ${sumVal(adds)})` : NA}</p>
@@ -583,18 +569,18 @@ function viewReport() {
     ${lpTable(removes, "Removals")}${lpTable(adds, "Additions")}
     <a href="#/liquidity">All liquidity events →</a></div>
   <div class="panel report-sec"><h3>4 · Buy / sell activity ${tm.is_partial ? tag("warn", "PARTIAL") : ""}</h3>
-    ${s ? `<p>${esc(tm.coverage_text)}</p><p>Buys <b>${s.buy_count}</b> (${fmtVal(s.buy_volume)}) · Sells <b>${s.sell_count}</b> (${fmtVal(s.sell_volume)})</p><p class="muted">Statistics describe every analysed record${tm.is_partial ? ", which cover only part of the requested period" : ""}${inv.payload?.bounded ? `; ${inv.payload.records_returned.toLocaleString()} of ${inv.payload.records_analysed.toLocaleString()} records were sent to the browser` : ""}.</p>` : `<p>${NA}</p><p class="muted">${esc(tm.coverage_text)}</p>`}
+    ${s ? `<p>${esc(covText(inv))}</p><p>Buys <b>${s.buy_count}</b> (${fmtVal(s.buy_volume)}) · Sells <b>${s.sell_count}</b> (${fmtVal(s.sell_volume)})</p><p class="muted">Statistics describe every analysed record${tm.is_partial ? ", which cover only part of the requested period" : ""}${inv.payload?.bounded ? `; ${inv.payload.records_returned.toLocaleString()} of ${inv.payload.records_analysed.toLocaleString()} records were sent to the browser` : ""}.</p>` : `<p>${NA}</p><p class="muted">${esc(covText(inv))}</p>`}
     <a href="#/sells">Sell-flow analysis →</a></div>
   <div class="panel report-sec"><h3>5 · Seller distribution</h3>
     ${s && s.sell_count ? `<p>${s.distinct_sellers.toLocaleString()} distinct sender addresses in the retrieved records. Largest sender: ${fmtPct(s.seller_concentration?.largest_seller?.share_of_observed_sell_volume)} of observed sell volume. Top 3: ${fmtPct(s.seller_concentration?.top3_share)}. Top 5: ${fmtPct(s.seller_concentration?.top5_share)}.</p><p class="muted">Shares cover ${s.seller_concentration?.valued_sell_count}/${s.seller_concentration?.sell_count} sells that carry a USD value. A fragmented or concentrated pattern describes the retrieved records. It is not evidence that addresses are related or coordinated.</p>` : `<p>${NA}</p>`}</div>
   <div class="panel report-sec"><h3>6 · Chronological observations</h3>
     <ul class="plain">
       <li>Liquidity window: ${esc(sum.text)}</li>
-      <li>Swap window: ${esc(tm.coverage_text)}</li>
+      <li>Swap window: ${esc(covText(inv))}</li>
       ${firstRem ? `<li>Earliest retrieved liquidity removal: <span class="mono">${esc(fmtTsPlain(firstRem.timestamp))}</span></li>` : ""}
       ${firstSell ? `<li>Earliest retrieved sell: <span class="mono">${esc(fmtTsPlain(firstSell.timestamp))}</span></li>` : ""}
     </ul><p class="muted">The two datasets can cover different spans. Order of events is shown for reference and does not imply one caused another. <a href="#/timeline">Open timeline →</a></p></div>
-  <div class="panel report-sec"><h3>7 · Data limitations</h3><ul class="plain">${(inv.limitations || []).map(x => `<li>${esc(x)}</li>`).join("")}</ul></div>
+  <div class="panel report-sec"><h3>7 · Data limitations</h3><ul class="plain">${uLimits(inv).map(x => `<li>${esc(x)}</li>`).join("")}</ul></div>
   <div class="panel report-sec"><h3>8 · Evidence references</h3>
     <p class="muted">${esc(refs)} Every table row links to its transaction on Solscan where a signature was supplied. Sender addresses are transaction signers, not verified owners.</p>
     <p class="muted">Sources: ${(inv.sources || []).map(esc).join(" · ")}.</p>${attrib("chain")}</div>`;
